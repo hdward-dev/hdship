@@ -1,0 +1,611 @@
+#!/usr/bin/env bash
+# hdship — hand a task from agent A to agent B, get a callback with the result,
+#          and let A walk into B's session when it must.
+#
+# Designed for herdr panes. A runs `send`, ends its turn (parks), B runs the
+# task and calls `done`, which files the result and pokes A back into a turn.
+#
+#   A: hdship send <b_pane> --task-file task.md
+#   A: (end turn — this is what makes A wakeable)
+#   B: hdship done <REQ> --result-file out.md
+#   A: hdship collect            # reads result.md, not the chat window
+#   A: hdship inspect <b_pane>   # only when the result is not enough
+set -uo pipefail
+
+ROOT="${HDSHIP_ROOT:-$HOME/.local/state/hdship}"
+REQDIR="$ROOT/req"
+AUDIT="$ROOT/audit.log"
+DEFAULT_DEADLINE=30m
+HERDR_BIN="${HERDR_BIN:-${HERDR_BIN_PATH:-herdr}}"
+SELF_PANE="${HERDR_PANE_ID:-}"
+
+C_OK=$'\033[32m'; C_WARN=$'\033[33m'; C_ERR=$'\033[31m'; C_DIM=$'\033[2m'; C_OFF=$'\033[0m'
+say()  { printf '%s\n' "$*"; }
+dim()  { printf '%s%s%s\n' "$C_DIM" "$*" "$C_OFF"; }
+warn() { printf '%s%s%s\n' "$C_WARN" "$*" "$C_OFF" >&2; }
+die()  { printf '%s%s%s\n' "$C_ERR" "$*" "$C_OFF" >&2; exit 1; }
+
+audit() { mkdir -p "$ROOT"; printf '%s\t%s\n' "$(date -Is)" "$*" >>"$AUDIT"; }
+
+usage() {
+  cat <<'USAGE'
+hdship — agent-to-agent task handoff over herdr
+
+  hdship send <target> (--task-file F | --task TEXT) [options]
+        --title T            label for the request
+        --deadline 30m       how long before status shows it as overdue (s/m/h/d)
+        --no-prompt          create the request but do not prompt B (for testing)
+        --dry-run            print the composed prompt, write nothing
+
+  hdship done <REQ> [--result-file F] [--stdin] [--no-notify] [--desktop-notify]
+        B side: file the result, mark DONE, poke A back into a turn.
+
+  hdship collect [--wait 60] [--all] [--json]
+        A side: print finished results. --wait polls until something lands.
+
+  hdship status [--all]
+  hdship inspect <target> [--tail N]     agent state + full scrollback + process info
+  hdship blocked <target> [--notify]      read a blocked approval dialog (read-only)
+  hdship answer <target> <key>... --confirm
+                                         send keys to a blocked dialog. Human decision only.
+  hdship watch <REQ> [--timeout 30m]     block until DONE (uses herdr events)
+  hdship gc [--older-than 7d]
+  hdship skills [install|status]         link SKILL.md into ~/.claude/skills and ~/.codex/skills
+Desktop notifications default to off for one-shot commands; set HDSHIP_NOTIFY=1
+(or pass --desktop-notify to 'done') to enable them. Unattended alerts for blocked
+agents come from the herdr plugin "me.hdship.notify", not from this CLI.
+
+Targets are herdr pane ids (w2:pC) or agent names. A's pane comes from
+$HERDR_PANE_ID. State lives in ~/.local/state/hdship.
+USAGE
+}
+
+# ---------- small helpers ----------
+
+jget() { # jget <file> <dotted.path>
+  node -e '
+    const fs=require("fs");
+    let v=JSON.parse(fs.readFileSync(process.argv[1],"utf8"));
+    for (const k of process.argv[2].split(".")) v = v==null?null:v[k];
+    process.stdout.write(v==null?"":String(v));
+  ' "$1" "$2" 2>/dev/null
+}
+
+jset() { # jset <file> key=value ...
+  local file="$1"; shift
+  node -e '
+    const fs=require("fs");
+    const o=JSON.parse(fs.readFileSync(process.argv[1],"utf8"));
+    for (const kv of process.argv.slice(2)) {
+      const i=kv.indexOf("="); if(i<0) continue;
+      const k=kv.slice(0,i), v=kv.slice(i+1);
+      o[k] = /^-?\d+$/.test(v) ? Number(v) : v;
+    }
+    fs.writeFileSync(process.argv[1], JSON.stringify(o,null,2)+"\n");
+  ' "$file" "$@"
+}
+
+parse_dur() { # 30m 2h 90s 1d -> seconds
+  local d="$1"
+  case "$d" in
+    *s) echo $(( ${d%s} )) ;;
+    *m) echo $(( ${d%m} * 60 )) ;;
+    *h) echo $(( ${d%h} * 3600 )) ;;
+    *d) echo $(( ${d%d} * 86400 )) ;;
+    ''|*[!0-9]*) echo 1800 ;;
+    *)  echo "$d" ;;
+  esac
+}
+
+human_age() { # seconds -> "3m12s"
+  local s="$1"
+  if   [ "$s" -ge 86400 ]; then printf '%dd%dh' $((s/86400)) $((s%86400/3600))
+  elif [ "$s" -ge 3600 ];  then printf '%dh%dm' $((s/3600)) $((s%3600/60))
+  elif [ "$s" -ge 60 ];    then printf '%dm%ds' $((s/60)) $((s%60))
+  else printf '%ds' "$s"; fi
+}
+
+now_epoch() { date +%s; }
+
+new_req_id() {
+  printf 'REQ-%s-%04x' "$(date +%m%d%H%M%S)" $((RANDOM & 0xffff))
+}
+
+herdr_ok() { command -v "$HERDR_BIN" >/dev/null 2>&1 || [ -x "$HERDR_BIN" ]; }
+
+# herdr prints JSON on failure; pull out the human-readable part.
+herdr_reason() {
+  node -e '
+    let s="";process.stdin.on("data",d=>s+=d).on("end",()=>{
+      const line=s.split("\n").find(l=>l.trim().startsWith("{"));
+      if(!line){process.stdout.write(s.trim());return}
+      try{const j=JSON.parse(line);process.stdout.write((j.error?.code?j.error.code+": " : "")+(j.error?.message??line))}
+      catch{process.stdout.write(line)}
+    });'
+}
+
+# ---------- send ----------
+
+cmd_send() {
+  local target="${1:-}"; shift || true
+  [ -n "$target" ] || die "usage: hdship send <target> (--task-file F | --task TEXT)"
+
+  local task_file="" task_text="" title="" deadline="$DEFAULT_DEADLINE"
+  local no_prompt=0 dry_run=0
+
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --task-file) task_file="${2:-}"; shift 2 ;;
+      --task)      task_text="${2:-}"; shift 2 ;;
+      --title)     title="${2:-}"; shift 2 ;;
+      --deadline)  deadline="${2:-}"; shift 2 ;;
+      --no-prompt) no_prompt=1; shift ;;
+      --dry-run)   dry_run=1; shift ;;
+      -h|--help)   usage; exit 0 ;;
+      *) die "unknown option: $1" ;;
+    esac
+  done
+
+  local body=""
+  if [ -n "$task_file" ]; then
+    [ -r "$task_file" ] || die "cannot read task file: $task_file"
+    body="$(cat "$task_file")"
+  elif [ -n "$task_text" ]; then
+    body="$task_text"
+  else
+    die "need --task-file or --task"
+  fi
+  [ -n "${body//[[:space:]]/}" ] || die "task is empty"
+
+  if [ -n "$SELF_PANE" ] && [ "$target" = "$SELF_PANE" ] && [ "${FORCE_SELF:-0}" != "1" ]; then
+    die "target is A's own pane ($SELF_PANE) — that is a self-wake loop. Set FORCE_SELF=1 to override."
+  fi
+
+  local req; req="$(new_req_id)"
+  local dir="$REQDIR/$req"
+  local self="${SELF_PANE:-<HERDR_PANE_ID unset>}"
+  local self_bin; self_bin="$(command -v hdship || echo "$0")"
+
+  local composed
+  composed="$(cat <<EOF
+$body
+
+---
+REQ: $req
+完成后的动作（按顺序执行，不要回复我）：
+
+1. 把结果写进 \`$dir/result.md\`
+   （根因、改动、测试输出、尚未解决的问题；大段日志也放这里，不要贴在消息里）
+
+2. 然后运行：
+   \`$self_bin done $req\`
+
+   如果你的环境跑不了这个命令，就退而求其次：
+   把结果写进上面的 result.md，并创建空文件 \`$dir/DONE\`。
+
+回调目标是 \`$self\`。不要往聊天里贴结果，只写文件。
+EOF
+)"
+
+  if [ "$dry_run" = "1" ]; then
+    say "── would prompt $target with ──"
+    printf '%s\n' "$composed"
+    return 0
+  fi
+
+  mkdir -p "$dir"
+  printf '%s\n' "$body" >"$dir/task.md"
+  node -e '
+    const fs=require("fs"), [file,req,title,aPane,target,ddl,created] = process.argv.slice(1);
+    fs.writeFileSync(file, JSON.stringify({
+      req, title, a_pane: aPane, target,
+      created_at: Number(created), deadline_at: Number(created) + Number(ddl),
+      status: "pending"
+    }, null, 2) + "\n");
+  ' "$dir/meta.json" "$req" "${title:-$req}" "$self" "$target" "$(parse_dur "$deadline")" "$(now_epoch)"
+  audit "send $req -> $target (A=$self)"
+
+  if [ "$no_prompt" = "1" ]; then
+    warn "(--no-prompt) request created, B was not prompted"
+    say "$req"
+    return 0
+  fi
+
+  herdr_ok || die "herdr not found (set HERDR_BIN)"
+  local out
+  out="$("$HERDR_BIN" agent prompt "$target" "$composed" 2>&1)" || {
+    jset "$dir/meta.json" "status=prompt_failed"
+    local reason; reason="$(printf '%s' "$out" | herdr_reason)"
+    die "failed to prompt $target — $reason"$'\n'"  (request kept at $dir)"
+  }
+  jset "$dir/meta.json" "status=running" "prompted_at=$(now_epoch)"
+  say "$req"
+  dim "  → $target prompted; result will land at $dir/result.md"
+}
+
+# ---------- done (B side) ----------
+
+cmd_done() {
+  local req="${1:-}"; shift || true
+  [ -n "$req" ] || die "usage: hdship done <REQ> [--result-file F] [--stdin] [--no-notify]"
+  local dir="$REQDIR/$req"
+  [ -d "$dir" ] || die "no such request: $req"
+
+  local result_file="" from_stdin=0 notify=1 notify_desktop=0
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --result-file)     result_file="${2:-}"; shift 2 ;;
+      --stdin)           from_stdin=1; shift ;;
+      --no-notify)       notify=0; shift ;;
+      --desktop-notify)  notify_desktop=1; shift ;;
+      *) die "unknown option: $1" ;;
+    esac
+  done
+  [ "${HDSHIP_NOTIFY:-0}" = "1" ] && notify_desktop=1
+
+  if [ -n "$result_file" ]; then
+    [ -r "$result_file" ] || die "cannot read: $result_file"
+    cat "$result_file" >"$dir/result.md"
+  elif [ "$from_stdin" = "1" ]; then
+    cat >"$dir/result.md"
+  elif [ ! -s "$dir/result.md" ]; then
+    die "no result: write $dir/result.md first, or pass --result-file / --stdin"
+  fi
+
+  : >"$dir/DONE"
+  local size; size=$(wc -c <"$dir/result.md" 2>/dev/null || echo 0)
+  jset "$dir/meta.json" "status=done" "done_at=$(now_epoch)" "result_bytes=${size:-0}"
+  audit "done $req (${size:-0}B)"
+
+  if [ "$notify" = "1" ]; then
+    local a_pane; a_pane="$(jget "$dir/meta.json" a_pane)"
+    if [ -z "$a_pane" ] || [ "$a_pane" = "<HERDR_PANE_ID unset>" ]; then
+      warn "no A pane recorded; A must run 'hdship collect'"
+    elif ! herdr_ok; then
+      warn "herdr not found; A must collect manually"
+    else
+      # A must be parked (idle) for a new message to land as a turn.
+      "$HERDR_BIN" agent wait "$a_pane" --until idle --timeout 600000 >/dev/null 2>&1 \
+        || warn "waited for $a_pane to reach idle, continuing anyway"
+
+      local msg="$req done — $dir/result.md"
+      if "$HERDR_BIN" agent prompt "$a_pane" "$msg" >/dev/null 2>&1; then
+        jset "$dir/meta.json" "notified_at=$(now_epoch)"
+        audit "notify $req -> $a_pane ok"
+        say "filed $req and notified $a_pane"
+      else
+        audit "notify $req -> $a_pane FAILED"
+        warn "could not notify $a_pane (it may be mid-turn); A must run 'hdship collect'"
+      fi
+    fi
+  else
+    say "filed $req (peer notification skipped)"
+  fi
+
+  if [ "$notify_desktop" = "1" ]; then
+    local t; t="$(jget "$dir/meta.json" title)"
+    desktop_notify "hdship: $req 完成" "${t:-$req} — $dir/result.md" 1 || true
+  fi
+}
+
+# ---------- collect (A side) ----------
+
+print_result() {
+  local req="$1" dir="$REQDIR/$1" json="${2:-0}"
+  if [ "$json" = "1" ]; then
+    node -e '
+      const fs=require("fs"), [dir,req]=process.argv.slice(1);
+      const meta=JSON.parse(fs.readFileSync(dir+"/meta.json","utf8"));
+      let result=""; try{result=fs.readFileSync(dir+"/result.md","utf8")}catch{}
+      process.stdout.write(JSON.stringify({...meta, result})+"\n");
+    ' "$dir" "$req"
+    return
+  fi
+  local title; title="$(jget "$dir/meta.json" title)"
+  say "═══ $req — $title"
+  if [ -s "$dir/result.md" ]; then
+    sed -e 's/^/  /' "$dir/result.md" | head -60
+    local n; n=$(wc -l <"$dir/result.md")
+    [ "$n" -gt 60 ] && dim "  … $((n-60)) more lines: $dir/result.md"
+  else
+    warn "  result.md is empty"
+  fi
+  dim "  dir: $dir"
+}
+
+cmd_collect() {
+  local wait_s=0 show_all=0 json=0
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --wait) wait_s="${2:-0}"; shift 2 ;;
+      --all)  show_all=1; shift ;;
+      --json) json=1; shift ;;
+      *) die "unknown option: $1" ;;
+    esac
+  done
+
+  local deadline=$(( $(now_epoch) + wait_s ))
+  while :; do
+    local found=0
+    for d in "$REQDIR"/*/; do
+      [ -d "$d" ] || continue
+      [ -e "$d/DONE" ] || continue
+      if [ "$show_all" != "1" ] && [ -e "$d/COLLECTED" ]; then continue; fi
+      found=1
+      print_result "$(basename "$d")" "$json"
+      [ "$show_all" != "1" ] && : >"$d/COLLECTED"
+    done
+    [ "$found" = "1" ] && return 0
+    if [ "$(now_epoch)" -ge "$deadline" ]; then
+      [ "$show_all" = "1" ] || dim "nothing finished yet"
+      return 0
+    fi
+    sleep 2
+  done
+}
+
+# ---------- status ----------
+
+cmd_status() {
+  local show_all=0
+  [ "${1:-}" = "--all" ] && show_all=1
+  [ -d "$REQDIR" ] || { dim "no requests yet"; return 0; }
+
+  local now; now=$(now_epoch)
+  printf '%-24s %-10s %-9s %-8s %s\n' "REQ" "TARGET" "STATE" "AGE" "DEADLINE"
+  local any=0
+  for d in "$REQDIR"/*/; do
+    [ -d "$d" ] || continue
+    local req meta target status created deadline_at
+    req="$(basename "$d")"; meta="$d/meta.json"
+    target="$(jget "$meta" target)"
+    created="$(jget "$meta" created_at)"
+    deadline_at="$(jget "$meta" deadline_at)"
+    status="$(jget "$meta" status)"
+    [ -e "$d/DONE" ] && status="done"
+    if [ "$show_all" != "1" ] && [ "$status" = "done" ] && [ -e "$d/COLLECTED" ]; then continue; fi
+
+    local age=$(( now - ${created:-$now} ))
+    local ddl="—"
+    if [ -n "$deadline_at" ]; then
+      local left=$(( deadline_at - now ))
+      if [ "$left" -lt 0 ]; then ddl="${C_ERR}overdue $(( -left / 60 ))m${C_OFF}"
+      else ddl="in $(human_age "$left")"; fi
+    fi
+    printf '%-24s %-10s %-9s %-8s %s\n' "$req" "${target:--}" "${status:--}" "$(human_age "$age")" "$ddl"
+    any=1
+  done
+  [ "$any" = "1" ] || dim "no active requests"
+}
+
+# ---------- inspect ----------
+
+cmd_inspect() {
+  local target="${1:-}"; shift || true
+  [ -n "$target" ] || die "usage: hdship inspect <target> [--tail N]"
+  local tail_n=80
+  [ "${1:-}" = "--tail" ] && { tail_n="${2:-80}"; }
+
+  herdr_ok || die "herdr not found"
+  say "──── agent ────"
+  "$HERDR_BIN" agent get "$target" 2>&1 | node -e '
+    let s="";process.stdin.on("data",d=>s+=d).on("end",()=>{
+      try{const j=JSON.parse(s);const a=j.result?.agent??j.result??j;
+        const keep=["pane_id","agent","agent_status","terminal_title","cwd","interactive_ready","tab_id"];
+        for(const k of keep) if(k in a) console.log("  "+k+": "+a[k]);
+      }catch{process.stdout.write(s)}
+    });'
+  say "──── process ────"
+  "$HERDR_BIN" pane process-info --pane "$target" 2>&1 | node -e '
+    let s="";process.stdin.on("data",d=>s+=d).on("end",()=>{
+      const line=s.split("\n").find(l=>l.trim().startsWith("{"))||"";
+      try{
+        const j=JSON.parse(line).result.process_info;
+        for(const p of j.foreground_processes||[])
+          console.log("  "+String(p.pid).padEnd(8)+String(p.name).padEnd(22)+(p.cmdline||"").slice(0,90));
+        if(j.shell_pid) console.log("  shell: "+j.shell_pid);
+      }catch{ if(s.trim()) console.log(s.trim()) }
+    });'
+  say "──── output (last $tail_n lines, unwrapped) ────"
+  "$HERDR_BIN" pane read "$target" --source recent-unwrapped 2>&1 | tail -n "$tail_n"
+}
+
+# ---------- blocked / answer ----------
+
+cmd_blocked() {
+  local target="${1:-}"
+  [ -n "$target" ] || die "usage: hdship blocked <target> [--notify]"
+  shift || true
+  local do_notify=0
+  [ "${1:-}" = "--notify" ] && do_notify=1
+  herdr_ok || die "herdr not found"
+
+  local st; st="$("$HERDR_BIN" agent get "$target" 2>&1 | node -e '
+    let s="";process.stdin.on("data",d=>s+=d).on("end",()=>{
+      try{const j=JSON.parse(s);const a=j.result?.agent??j.result??j;process.stdout.write(String(a.agent_status??""))}catch{}})')"
+
+  say "agent_status: ${st:-unknown}"
+  [ "$st" = "blocked" ] || [ "$st" = "unknown" ] || warn "not blocked — the dialog below may be stale output"
+
+  say "──── dialog ────"
+  local snap; snap="$("$HERDR_BIN" pane read "$target" --source visible 2>&1)"
+  printf '%s\n' "$snap" | tail -25
+
+  local dir=""
+  for d in "$REQDIR"/*/; do
+    [ "$(jget "$d/meta.json" target 2>/dev/null)" = "$target" ] && { dir="$d"; break; }
+  done
+  if [ -n "$dir" ]; then
+    printf '%s\n' "$snap" >"$dir/blocked.txt"
+    dim "saved to $dir/blocked.txt"
+  fi
+  if [ "$do_notify" = "1" ] && [ "$st" = "blocked" ]; then
+    desktop_notify "hdship: 权限申请待处理" "$target — $(printf '%s\n' "$snap" | grep -v '^\s*$' | tail -2 | tr '\n' ' ' | cut -c1-160)" 2 || true
+  fi
+  dim "answer with: hdship answer $target <key>... --confirm"
+}
+
+cmd_answer() {
+  local target="${1:-}"; shift || true
+  [ -n "$target" ] || die "usage: hdship answer <target> <key>... --confirm"
+  local keys=() confirm=0
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --confirm) confirm=1; shift ;;
+      -*) die "unknown option: $1" ;;
+      *) keys+=("$1"); shift ;;
+    esac
+  done
+
+  [ "${#keys[@]}" -gt 0 ] || die "give at least one key (e.g. 1, y, enter, esc)"
+  if [ "$confirm" != "1" ]; then
+    cat >&2 <<EOF
+refusing to type into an approval dialog without --confirm.
+
+This sends keys to another agent's permission prompt. That is a decision a
+human has to make: approve it yourself in $target, or re-run with --confirm
+after reading 'hdship blocked $target' and deciding exactly which option.
+
+  keys: ${keys[*]}
+EOF
+    exit 2
+  fi
+
+  herdr_ok || die "herdr not found"
+  audit "answer $target keys=${keys[*]}"
+  local before; before="$("$HERDR_BIN" agent get "$target" 2>&1 | node -e '
+    let s="";process.stdin.on("data",d=>s+=d).on("end",()=>{try{const j=JSON.parse(s);process.stdout.write(String((j.result?.agent??j.result??j).agent_status??""))}catch{}})')"
+
+  "$HERDR_BIN" agent send-keys "$target" "${keys[@]}" || die "send-keys failed"
+
+  sleep 2
+  local after; after="$("$HERDR_BIN" agent get "$target" 2>&1 | node -e '
+    let s="";process.stdin.on("data",d=>s+=d).on("end",()=>{try{const j=JSON.parse(s);process.stdout.write(String((j.result?.agent??j.result??j).agent_status??""))}catch{}})')"
+
+  say "status: ${before:-unknown} → ${after:-unknown}"
+  if [ "$after" = "blocked" ]; then
+    warn "still blocked. Do NOT send more keys blindly — it may be a second, different question."
+  fi
+}
+
+# ---------- watch ----------
+
+cmd_watch() {
+  local req="${1:-}"; shift || true
+  [ -n "$req" ] || die "usage: hdship watch <REQ> [--timeout 30m]"
+  local dir="$REQDIR/$req"
+  [ -d "$dir" ] || die "no such request: $req"
+  local timeout_s=1800
+  [ "${1:-}" = "--timeout" ] && timeout_s="$(parse_dur "${2:-1800}")"
+
+  local deadline=$(( $(now_epoch) + timeout_s ))
+  while [ ! -e "$dir/DONE" ]; do
+    if [ "$(now_epoch)" -ge "$deadline" ]; then
+      warn "timed out after $(human_age "$timeout_s") without DONE"
+      return 1
+    fi
+    sleep 2
+  done
+  say "$req is done — $(wc -c <"$dir/result.md" 2>/dev/null || echo 0) bytes at $dir/result.md"
+}
+
+# ---------- gc ----------
+
+cmd_gc() {
+  local older="7d"
+  [ "${1:-}" = "--older-than" ] && older="${2:-7d}"
+  local secs; secs="$(parse_dur "$older")"
+  local cutoff=$(( $(now_epoch) - secs )) n=0 bad=0
+  for d in "$REQDIR"/*/; do
+    [ -d "$d" ] || continue
+    local ts=""
+    [ -f "$d/meta.json" ] && ts="$(jget "$d/meta.json" created_at)"
+    # A request without a readable meta.json can never age out on its own, so
+    # treat it as corrupt and reclaim it instead of leaking the directory.
+    if [ -z "$ts" ] || ! [ "$ts" -ge 0 ] 2>/dev/null; then
+      warn "removing corrupt request $(basename "$d") (no readable meta.json)"
+      rm -rf "$d"; n=$((n+1)); bad=$((bad+1)); continue
+    fi
+    if [ "$ts" -lt "$cutoff" ]; then rm -rf "$d"; n=$((n+1)); fi
+  done
+  say "removed $n request(s) older than $older"
+  [ "$bad" -gt 0 ] && say "  ($bad of them were corrupt)"
+  return 0
+}
+
+# ---------- desktop notifications ----------
+
+# notify-send is often absent on NixOS; fall back to the raw D-Bus call.
+desktop_notify() { # title, body, [urgency 0=low 1=normal 2=critical]
+  local title="$1" body="${2:-}" urgency="${3:-1}"
+  [ "${HDSHIP_NOTIFY:-1}" = "0" ] && return 0
+
+  if command -v notify-send >/dev/null 2>&1; then
+    local u=normal
+    case "$urgency" in 0) u=low ;; 2) u=critical ;; esac
+    notify-send -a hdship -u "$u" -t 8000 "$title" "$body" 2>/dev/null && return 0
+  fi
+  if command -v dbus-send >/dev/null 2>&1; then
+    dbus-send --session --type=method_call --dest=org.freedesktop.Notifications \
+      /org/freedesktop/Notifications org.freedesktop.Notifications.Notify \
+      string:"hdship" uint32:0 string:"" \
+      string:"$title" string:"$body" \
+      array:string:"" dict:string:string:"" int32:8000 2>/dev/null && return 0
+  fi
+  warn "no notify-send or dbus-send available; notification dropped: $title"
+  return 1
+}
+
+
+# ---------- skills ----------
+
+SKILL_SRC="$HOME/.agents/skills/hdship/SKILL.md"
+SKILL_TARGETS=("$HOME/.claude/skills/hdship" "$HOME/.codex/skills/hdship")
+
+cmd_skills() {
+  local action="${1:-status}"
+  # pi and agy read ~/.agents/skills natively; the others need their own copy.
+  case "$action" in
+    install)
+      [ -r "$SKILL_SRC" ] || die "skill source missing: $SKILL_SRC"
+      for t in "${SKILL_TARGETS[@]}"; do
+        mkdir -p "$t"
+        rm -f "$t/SKILL.md"
+        ln -s "$SKILL_SRC" "$t/SKILL.md"
+        say "linked  ${t/#$HOME/~}/SKILL.md"
+      done
+      dim "  pi + agy pick it up from ~/.agents/skills directly; new session or /reload to load"
+      ;;
+    status|*)
+      say "source: ${SKILL_SRC/#$HOME/~}  $([ -r "$SKILL_SRC" ] && echo ok || echo MISSING)"
+      for t in "${SKILL_TARGETS[@]}"; do
+        if [ -L "$t/SKILL.md" ] && [ "$(readlink "$t/SKILL.md")" = "$SKILL_SRC" ]; then
+          say "  ${t/#$HOME/~}  linked"
+        elif [ -e "$t/SKILL.md" ]; then
+          warn "  ${t/#$HOME/~}  present but not a link to the source"
+        else
+          say "  ${t/#$HOME/~}  absent"
+        fi
+      done
+      ;;
+  esac
+}
+
+# ---------- main ----------
+
+cmd="${1:-}"; shift || true
+case "$cmd" in
+  send)    cmd_send "$@" ;;
+  done)    cmd_done "$@" ;;
+  collect) cmd_collect "$@" ;;
+  status)  cmd_status "$@" ;;
+  inspect) cmd_inspect "$@" ;;
+  blocked) cmd_blocked "$@" ;;
+  answer)  cmd_answer "$@" ;;
+  watch)   cmd_watch "$@" ;;
+  gc)      cmd_gc "$@" ;;
+  notifyd) die "notifyd was removed — blocked-agent alerts are now event-driven: herdr plugin list (me.hdship.notify)" ;;
+  skills)  cmd_skills "$@" ;;
+  ''|-h|--help|help) usage ;;
+  *) die "unknown command: $cmd (try: hdship --help)" ;;
+esac

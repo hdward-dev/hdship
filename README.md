@@ -1,0 +1,250 @@
+# hdship
+
+把**外部消息**（飞书 / Telegram / 任意 HTTP webhook）送进你在 [herdr](https://herdr.dev) 里跑着的 AI agent，再把回答送回原会话；另外还有一条 **agent ↔ agent 的任务接力**通道。
+
+```
+飞书群/私聊  ──┐
+Telegram     ──┼─►  hdshipd（网关）  ──►  herdr 里的 agent pane  ──►  结果
+HTTP webhook ──┘         │                      ▲                    │
+                         └──────────────────────┴────────────────────┘
+                              SQLite 队列 / 幂等 / 重试 / 看门狗
+```
+
+## 它解决什么问题
+
+herdr 是一个终端里的多 agent 工作台：每个 agent 活在自己的 pane 里，能在任意目录干活、跑命令、改代码。但它**没有对外入口** —— 你离开电脑就指挥不动它。
+
+hdshipd 补的就是这个入口：
+
+- **入站**：外部消息 → SQLite 队列 → `herdr agent prompt` → agent 干活
+- **出站**：agent 的回答 → 回到原来那个聊天窗口（飞书还会边跑边刷流式卡片）
+- **隔离**：一个会话一个 pane，互不干扰；所有渠道 pane 都在 `message-boxes` 这个 workspace 里
+- **不依赖公网**：飞书走长连接，不需要公网 IP、不用 webhook、不用内网穿透
+
+同时 `hdship` 这个 CLI 解决另一半问题：**agent 之间怎么交接任务**。A 派活给 B，B 把结果写进文件回调，A 醒来读文件 —— 而不是把一大段结论糊在聊天窗口里。
+
+## 三个组件
+
+| 组件 | 语言 | 行数 | 职责 |
+|---|---|---|---|
+| `bin/hdshipd` | node（零依赖） | ~2300 | 网关守护进程：队列、路由、派发、收获、看门狗 |
+| `bin/hdship` | bash | ~610 | agent↔agent 接力 CLI：`send` / `done` / `collect` / `blocked` / `answer` |
+| `herdr-plugin/` | node | ~160 | herdr 插件：agent 卡在权限对话框时弹桌面通知（替代轮询） |
+
+再往外是**可插拔的渠道适配器**（`channels/*.mjs`）：`feishu`、`telegram`、`process`（任何能打印 JSON 行的脚本都算一个渠道）。
+
+## 快速开始
+
+```bash
+git clone git@github.com:hdward-dev/hdship.git
+cd hdship
+./install.sh --dry-run     # 先看它要动哪些文件
+./install.sh
+```
+
+装完会得到：
+
+```
+~/.local/bin/hdship                                      CLI
+~/.local/bin/hdshipd                                     网关
+~/.local/lib/hdshipd/channels/{feishu,telegram,process}.mjs   内置适配器
+~/.herdr-plugins/hdship-notify/                          通知插件
+~/.agents/skills/hdship/SKILL.md                         agent 用的说明书
+~/.config/hdshipd/config.json                            配置（0600）
+```
+
+```bash
+# 1. 填配置：最低限度要有 routes 和目标 pane
+$EDITOR ~/.config/hdshipd/config.json
+
+# 2. 常驻
+hdshipd install-service
+systemctl --user daemon-reload && systemctl --user enable --now hdshipd
+
+# 3. 自检
+hdshipd doctor          # 环境、pane、适配器、队列
+hdshipd channels        # 每个适配器暴露了哪些钩子、生效配置（密钥脱敏）
+hdshipd box list        # message-boxes 布局 + 每个会话 pane + 剩余容量
+```
+
+发一条试试：
+
+```bash
+curl -s localhost:9292/ingress \
+  -H "authorization: Bearer $(cat ~/.local/state/hdshipd/token)" \
+  -H 'content-type: application/json' \
+  -d '{"source":"webhook","thread":"deploy","body":"为什么最新构建挂了？","target":"w2:pC"}'
+```
+
+## 飞书接入
+
+1. 开发者后台建自建应用，开机器人能力
+2. **事件与回调 → 订阅方式 → 使用长连接接收事件**，添加事件 `im.message.receive_v1`
+3. 权限：`im:message`、`im:message:send_as_bot`、`im:resource`（附件）、
+   `im:message:readonly`（拉历史）；想收群里**所有**消息还要 `im:message.group_msg`（敏感权限，需审批）
+4. 发布版本，把机器人拉进目标群
+5. 长连接需要官方 SDK（protobuf 分帧，手写不现实）：
+
+```bash
+cd ~/.local/lib/hdshipd && npm i @larksuiteoapi/node-sdk    # ~42MB，只有 feishu 适配器需要
+```
+
+配置里填 `appId` / `appSecret`，重启服务。日志出现这两行就通了：
+
+```
+[feishu] authenticated on feishu as <机器人名> (ou_xxx…)
+[feishu] long connection ready
+```
+
+**哪些消息会被处理**（两道独立的闸）：
+
+| 闸 | 键 | 作用 |
+|---|---|---|
+| @ 门禁 | `mentionOnly` / `chatPolicies.<chat_id>.mentionOnly` | 群里是否必须被 @ 才处理；私聊不受此限 |
+| 发送者门禁 | `allowedOpenIds` / `chatPolicies.<chat_id>.allowedOpenIds` | 谁有资格驱动 agent；空 = 不限 |
+
+「@机器人」和「@你本人」都算触发（`mentionOpenIds` 默认回落到 `allowedOpenIds`）。
+每个群可以单独覆盖，例如只让产品群全收、技术群必须 @：
+
+```json
+"mentionOnly": true,
+"chatPolicies": {
+  "oc_product_group_id": { "mentionOnly": false }
+}
+```
+
+## 渠道适配器是可插拔的
+
+丢一个 `<name>.mjs` 到 `~/.config/hdshipd/channels/`，**热加载**，不用重启：
+
+```js
+export const meta = { name: "matrix", description: "…", mode: "pull" };
+
+export async function start(ctx) {          // 入站（长轮询/长连接/子进程都行）
+  ctx.ingest({ thread, body, title, target, idempotency_key });
+}
+
+export async function onProgress(ctx, row, text, seq) {  // 可选：流式
+  // text 里只有「这一轮新出现的行」，不是整屏
+}
+
+export async function send(ctx, row, text) { // 出站：回答回到这个 source
+}
+```
+
+`ctx` 提供 `config`（`config.json → channels.<id>`）、`kv`（SQLite 支撑的持久 KV）、
+`files`（附件落盘 + 记录）、`signal`（关闭时 abort）、`ingest`、`log`/`warn`。
+完整契约见 [`docs/channels.md`](docs/channels.md)。
+
+三个内置适配器代表三种形态：
+
+- `feishu` — 长连接入站、流式卡片、附件下载、拉历史补上下文
+- `telegram` — `getUpdates` 长轮询，`sendMessage` 回传
+- `process` — **不用写 JS**：spawn 一个命令，stdout 每行 JSON 就是一条消息
+
+## 消息落在哪：`message-boxes`
+
+外部消息不会劫持你正在用的 pane。每个会话在 `message-boxes` 这个 workspace 里拿自己的 pane：
+
+```
+workspace  message-boxes
+  ├─ tab  2026产品研发部 · 5b98   → pane wH:p1   agent feishu-2026-5b98
+  ├─ tab  p2p-2dfe4d · 07e3       → pane wH:p2   agent feishu-p2p-2dfe4d-07e3
+  └─ tab  telegram-12345 · a1b2   → pane …
+```
+
+命名分两套，因为 herdr 对 agent 名有限制（`[a-z0-9_-]`、小写、≤32 字符），而 tab 标签可以写中文：
+
+| 用途 | 例子 |
+|---|---|
+| agent 名（herdr 要求） | `feishu-oc-aaa-d340` |
+| tab 标签（给人看） | `测试群A · d340` |
+
+**什么都不用预建**。workspace、tab、pane、agent 任何一层缺失（第一次来消息、herdr 重启、你手动关掉了）都会按需重建；pane 还在但 agent 死了，会在原 pane 里重启它。
+
+容量三层上限（`perConversation`）：每渠道 12 个、全局 24 个、可用内存低于 4096MB 就拒绝再起。
+一个 agent pane 约 **220MB RSS**，所以内存地板才是真正保护机器的那个。空闲 120 分钟自动回收。
+
+## 可靠性：三类「没反应」都踩过
+
+外部消息的失败几乎都表现成「没回复」，但根因完全不同。这里的处理是打了实战补丁的：
+
+| 失败形态 | 现象 | 处理 |
+|---|---|---|
+| agent 跑了个飞天命令 | `grep -rn … ~` 扫全盘 16 分钟 | `promptTimeoutMs`（默认 30 分钟）到点只 `esc` 一次，**不重新塞 prompt**（那会变成 steering 叠加） |
+| 模型路由挂死 | 状态 `working`、屏幕在转圈、**session 文件 0 增长** | `stuckPane` 看门狗：20 分钟无产出 → esc；25 分钟 → SIGTERM agent（校验进程名，不误杀 shell），下次派发自动重建 |
+| 我的派发逻辑自旋 | 5 万行日志、`attempts` 五万+ | 退避 + 节流：忙就 5~10 秒后再来，日志 10 秒一条 |
+| agent 不按协议回传结果 | 消息永远挂着 | 三层收获（见下）+ 放弃时明确告知发送方 |
+| 卡在权限对话框 | 代码层看不见 | `blockedTimeout` 5 分钟后主动回告，附上对话框内容和处理命令 |
+
+**三层结果收获**（不依赖 agent 配合）：
+
+1. 它按 prompt 要求写的 `results/<id>.md`
+2. 否则读 `agent_session` 的 jsonl —— 每个 herdr 集成的 agent 都会把自己的transcript 写在那里；只认 `stopReason === "stop"` 的记录（`toolUse` 是过程评论，发给用户就是一堆推理文本）
+3. 否则读屏幕尾部，且必须「像人话」（计时器、状态栏、`Elapsed 17m 0s` 一律拒绝）
+
+还有一个容易忽略的点：**结果文件为空模板**（`根因：N/A / 改动：无`）会被当作没写，改从会话记录里取真实回答。
+
+## 安全
+
+- 网关只监听 `127.0.0.1`，`/ingress` 要 bearer token
+- token **不写进 prompt** —— prompt 里只有 `$(cat ~/.local/state/hdshipd/token)`（0600），否则它会进 pane 的 scrollback 和 agent 的 session jsonl
+- 附件落盘有路径穿越防护（`../../etc/passwd` → 落在消息自己的目录里），名字自动去重
+- 发送者白名单默认建议打开：清空 `allowedOpenIds` 意味着那个群里任何人都能让 agent 在你机器上跑命令
+
+## 排障速查
+
+```bash
+hdshipd doctor                    # 环境 / pane / 适配器 / 队列
+hdshipd channels                  # 适配器钩子 + 生效配置（密钥脱敏）
+hdshipd box list                  # 会话 pane + 容量
+hdshipd stuck-check               # 每个 working pane 是否在产出（只读）
+hdshipd preview-prompt <thread>   # agent 到底会收到什么 prompt
+hdshipd progress-preview <pane>   # 流式卡片会显示什么
+hdshipd reload                    # 重扫适配器目录
+hdshipd blocked-notify            # 立刻发一次「卡住了」回告
+hdshipd config                    # 生效的完整配置
+```
+
+日志里几个关键行：
+
+| 日志 | 含义 |
+|---|---|
+| `[feishu] long connection ready` | 长连接建立 |
+| `[feishu] mention gate: …` | 启动时装载的 @ 门禁与触发名单 |
+| `[feishu] chat policies: …` | 每个群的策略 |
+| `ignored group message … mentions=[…] triggers=…` | 消息到了但被门禁挡掉（含正文预览，能自证原因） |
+| `defer <id>: <pane> is working` | 目标 pane 忙，退避重试 |
+| `harvested <id> … — no result file` | agent 没回传，网关自己捞的 |
+| `stuck pane …: no session growth for Nm — esc sent` | 看门狗动手了 |
+| `watching <pane> for progress` | 开始监控一个可能卡死的 pane |
+
+## 依赖与约束
+
+- node ≥ 22（用到 `node:sqlite`；开发时在 24 上跑）
+- bash ≥ 4、`herdr` 在 `PATH`
+- 零 npm 依赖，**唯一例外**是飞书入站需要的 `@larksuiteoapi/node-sdk`（protobuf 长连接，可选）
+- 单机单用户设计：没有多租户、没有鉴权体系之外的隔离
+
+## 仓库结构
+
+```
+bin/hdship             agent↔agent 接力 CLI
+bin/hdshipd            网关守护进程
+channels/              内置渠道适配器（热的，改完即生效）
+herdr-plugin/          herdr 通知插件（agent 卡住时弹窗）
+docs/channels.md       适配器契约
+docs/agent-skill.md    agent 侧的说明书（SKILL.md）
+examples/              配置样例
+install.sh             安装 / 备份 / 提示后续步骤
+```
+
+## 为什么代码长这样
+
+它是一边踩坑一边长出来的，几个决定值得写下来：
+
+- **队列和状态放 SQLite**，不放散落的文件 —— 幂等键、重试次数、「每 pane 只有一个 turn」都需要事务
+- **派发前先抢占**：解析目标可能很慢（要创建 pane），期间 500ms 的泵不能把同一行再捞一次
+- **超时只中断一次，不重发**：往忙着的 agent 里塞 prompt 是反效果
+- **收获要看 `stopReason`**：`toolUse` 是过程评论，不是答案
+- **看门狗看 session 文件增长**，不看状态位 —— 卡死的 pane 会一直自称 `working`

@@ -1,0 +1,27 @@
+id = "me.hdship.notify"
+name = "hdship Notify"
+version = "0.1.0"
+min_herdr_version = "0.7.0"
+description = "Desktop alert the moment an agent blocks on a permission prompt or finishes."
+platforms = ["linux", "macos"]
+
+[[actions]]
+id = "toggle"
+title = "Toggle hdship notify"
+command = ["node", "notify.mjs", "toggle"]
+
+[[actions]]
+id = "enable"
+title = "Enable hdship notify"
+command = ["node", "notify.mjs", "enable"]
+
+[[actions]]
+id = "disable"
+title = "Disable hdship notify"
+command = ["node", "notify.mjs", "disable"]
+
+# Global: unlike the raw socket API, plugin event hooks need no pane_id,
+# so this replaces notifyd's 3-second polling with a push per transition.
+[[events]]
+on = "pane.agent_status_changed"
+command = ["node", "notify.mjs", "event"]

@@ -1,0 +1,12 @@
+# runtime state and secrets never belong in the repo
+config.json
+*.token
+node_modules/
+package-lock.json
+state/
+logs/
+results/
+sessions/
+*.log
+*.sqlite*
+.DS_Store
