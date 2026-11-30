@@ -14,6 +14,23 @@ the **task** through herdr and the **result** through a file.
 A request lives in `~/.local/state/hdship/req/<REQ>/` and holds
 `task.md`, `meta.json`, `result.md`, `DONE`, and `blocked.txt` when there is one.
 
+## 什么时候该用（而不是自己干）
+
+先问一句：**这件事我自己做，是不是要跨出这个 pane？** 如果是，再考虑接力。
+
+| 情况 | 为什么接给另一个 agent |
+|---|---|
+| 另一个仓库 / 另一块机器的活 | 对方 pane 已经在那个 cwd 里，有那个仓库的上下文和工具链 |
+| 异构 agent 更擅长 | 比如 claude 跑长文写作、agy 跑某套本地工具链，你这边没有 |
+| 长任务（构建、回归、批量采集） | 派出去后你可以结束这一轮，不用干等；回调会把你叫醒 |
+| 会话快满了 | 把一块独立工作交给新 pane，自己的上下文留给结论 |
+| 需要人接手的审批链 | 对方卡在权限对话框时，你能读对话框、把选择权交回给人 |
+| 先取证再下结论 | 派对方去查证，你拿到 `result.md` 再写判断，而不是转述二手信息 |
+
+**不该用的情况**：紧凑的「改一行 → 跑一次 → 看输出」循环。回调要等对方完成整轮，
+秒到分钟级；那种循环应当直接驱动终端：`herdr pane run <pane> "cmd"` 然后
+`herdr pane read <pane> --source recent-unwrapped`。
+
 ## A — sending
 
 ```sh

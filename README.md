@@ -165,6 +165,74 @@ workspace  message-boxes
 容量三层上限（`perConversation`）：每渠道 12 个、全局 24 个、可用内存低于 4096MB 就拒绝再起。
 一个 agent pane 约 **220MB RSS**，所以内存地板才是真正保护机器的那个。空闲 120 分钟自动回收。
 
+## agent ↔ agent：任务接力
+
+网关解决「外面的人怎么找到你」，`hdship` 解决「两个 agent 怎么交付」。
+场景：**A 需要一个只有 B 才能干或只有 B 那边才有上下文的活**。
+
+### 为什么不直接把话说完
+
+把结论一大段贴回聊天窗口有三层代价：会被截断、会被后续消息冲掉、无法被引用或 diff。
+所以 `hdship` 把**任务走 herdr，结果走文件**：
+
+```
+A: hdship send w9:pF --task-file task.md --deadline 30m
+A: （结束这一轮 —— 这一步才是让 A 能被叫醒的关键）
+B: 干活，把结果写进 result.md，然后 hdship done <REQ>
+A: 被唤醒：“REQ-… done — /path/to/result.md”
+A: 读文件，而不是读聊天摘要
+```
+
+一个请求就是目录 `~/.local/state/hdship/req/<REQ>/`：
+`task.md`、`meta.json`、`result.md`、`DONE`，遇到权限对话框还有 `blocked.txt`。
+
+### 六种典型场景
+
+| 场景 | 为什么接给另一个 agent |
+|---|---|
+| **跳仓库**：改 web 和固件两边 | 对方 pane 的 cwd 就在那个仓库，有它的工具链和约定 |
+| **异构 agent 分工** | 写作交给 claude、本地工具链交给 agy，你这边没有那些能力 |
+| **长任务派发**（构建/回归/批量采集） | 派出去后你结束这一轮，不用干等；完成时回调把你叫醒 |
+| **上下文快满** | 独立的一块丢给新 pane，自己的上下文留给结论 |
+| **取证再判断** | 派对方去查证据，你拿到文件再写结论，而不是转述二手信息 |
+| **人工审批链** | 对方卡在权限对话框时，你读对话框、把选择权交回给人 |
+
+**不适合**：紧凑的「改一行 → 跑一次 → 看输出」循环。回调要等对方完成整轮（秒到分钟级），
+那种循环应该直接驱动终端：`herdr pane run <pane> "cmd"` + `herdr pane read <pane> --source recent-unwrapped`。
+
+### 配套命令
+
+```bash
+hdship status                      # 看板：REQ / 目标 / 状态 / 年龄 / 截止时间
+hdship collect                     # 取回已完成的 result.md 并标记已读
+hdship collect --wait 60 --json    # 阻塞等一分钟，机器可读
+hdship watch <REQ> --timeout 30m   # 阻塞直到 DONE（走 herdr 事件，不轮询文件）
+hdship inspect <pane>              # 结果不是不够，而是你看不懂时：三秒看清它的现场
+hdship blocked <pane>              # B 卡在权限对话框：只读地读出对话框内容
+hdship answer <pane> 1 --confirm   # 人已经决定了才用这个；没有 --confirm 会拒绝执行
+hdship gc --older-than 7d          # 清理旧请求（顺手回收没有 meta.json 的损坏目录）
+```
+
+### 三个诚实的限制
+
+1. **回调要等对方完成一整轮**。B 活着但很慢时，你只能 `status` 看过期，别用紧循环轮询。
+2. **B 死了或额度用完**，请求会停在 `waiting`，回调永远不会来 —— `hdship status` 会把它标成 overdue。
+3. **`blocked` 只能检测装有 herdr 集成的 agent**（`herdr integration status`）。否则状态读 `unknown`，回调不可靠。
+
+### 和网关的关系
+
+两者可以串起来，但职责不同：
+
+```
+外部消息 → hdshipd（队列/路由/重试）→ 会话 pane 里的 agent
+                                              │ 发现“这活得让另一个仓库的 agent 做”
+                                              ▼
+                                       hdship send（人/A↔B 接力）
+```
+
+不要把 `hdship send` 当队列用（它没有重试和幂等），也不要把网关当接力用（它面向外部来源，
+不处理「A 等 B」的语义）。
+
 ## 可靠性：三类「没反应」都踩过
 
 外部消息的失败几乎都表现成「没回复」，但根因完全不同。这里的处理是打了实战补丁的：
