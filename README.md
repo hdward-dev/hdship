@@ -1,6 +1,6 @@
 # hdship
 
-把 [herdr](https://herdr.dev) 里的 AI agent 和外面的世界连起来：**外部消息能进来，agent 之间能互相派活。**
+把 [herdr](https://herdr.dev) 里的 AI agent 彼此连起来，再接上外面的世界：**agent 之间能互相派活，外部消息也能进来。**
 
 ## 简介
 
@@ -8,15 +8,29 @@ hdship 不是又一个 agent 框架。它给**已经在 herdr 里跑着的 agent
 
 | | 功能 | 通信方向 | 一句话 |
 |---|---|---|---|
-| **①** | **外部消息渠道** | 人 → agent → 人 | 飞书 / Telegram / webhook 的消息进入 agent，回答送回原会话 |
-| **②** | **agent 之间的消息交互** | agent ↔ agent | A 把任务交给 B，B 把结果写进文件并回调，A 醒来读文件 |
+| **①** | **agent 之间的消息交互** | agent ↔ agent | A 把任务交给 B，B 把结果写进文件并回调，A 醒来读文件 |
+| **②** | **外部消息渠道** | 人 → agent → 人 | 飞书 / Telegram / webhook 的消息进入 agent，回答送回原会话 |
 
 两者共用同一套底子（herdr 的 pane、一个 SQLite 队列、「结果落文件」的约定），但解决的是两种完全不同的失败模式：
 
-- **①** 缺的是**入口**。herdr 是终端里的工作台：每个 agent 活在自己的 pane，能在任意目录跑命令、改代码 —— 但你一离开电脑就指挥不动它。
-- **②** 缺的是**交付通道**。两个 agent 之间没有交货的地方，只能靠人在中间转述，或者把大段结论糊进聊天窗口。
+- **①** 缺的是**交付通道**。两个 agent 之间没有交货的地方，只能靠人在中间转述，或者把大段结论糊进聊天窗口。
+- **②** 缺的是**入口**。herdr 是终端里的工作台：每个 agent 活在自己的 pane，能在任意目录跑命令、改代码 —— 但你一离开电脑就指挥不动它。
 
-### ① 外部消息渠道
+### ① agent 之间的消息交互
+
+```
+A（pane 1）── hdship send <target> ──►  B（pane 2）
+    ▲                                        │
+    └──── 回调 + result.md（走文件）◄───────┘
+```
+
+- **任务走 herdr，结果走文件**：不把结论贴进聊天窗口（会被截断、会被后续消息冲掉、无法 diff）
+- **A 结束这一轮才算交出去**：这是 A 能被回调叫醒的前提，而不是阻塞干等
+- **能跨的东西**：跨 pane、跨仓库（对方 cwd 就在那里）、跨 agent 类型（pi / claude / agy…）
+- **验收时有手段**：`status` 看板、`watch` 阻塞等、`inspect` 看对方现场、`blocked`/`answer` 处理权限对话框
+- **人始终在环路里**：`answer` 不加 `--confirm` 会直接拒绝执行
+
+### ② 外部消息渠道
 
 ```
 飞书（长连接） / Telegram / 任意 HTTP webhook
@@ -34,31 +48,17 @@ hdship 不是又一个 agent 框架。它给**已经在 herdr 里跑着的 agent
 - **不靠公网**：飞书走 WebSocket 长连接，不需要公网 IP、不用 webhook、不用内网穿透
 - **渠道可插拔**：一个 `.mjs` 文件就是一个渠道，热加载；不想写 JS 就用 `process` 适配器（任何能打印 JSON 行的脚本）
 
-### ② agent 之间的消息交互
-
-```
-A（pane 1）── hdship send <target> ──►  B（pane 2）
-    ▲                                        │
-    └──── 回调 + result.md（走文件）◄───────┘
-```
-
-- **任务走 herdr，结果走文件**：不把结论贴进聊天窗口（会被截断、会被后续消息冲掉、无法 diff）
-- **A 结束这一轮才算交出去**：这是 A 能被回调叫醒的前提，而不是阻塞干等
-- **能跨的东西**：跨 pane、跨仓库（对方 cwd 就在那里）、跨 agent 类型（pi / claude / agy…）
-- **验收时有手段**：`status` 看板、`watch` 阻塞等、`inspect` 看对方现场、`blocked`/`answer` 处理权限对话框
-- **人始终在环路里**：`answer` 不加 `--confirm` 会直接拒绝执行
-
-选哪一个：外部来的人问用 ①，agent 之间交货用 ②。两者可以串（①的会话 pane 里发现该找另一个仓库的 agent，就发起 ②）。
+选哪一个：agent 之间交货用 ①，外部来的人问用 ②。两者可以串（②的会话 pane 里发现该找另一个仓库的 agent，就发起 ①）。
 
 ## 三个组件
 
 | 组件 | 语言 | 行数 | 对应功能 | 职责 |
 |---|---|---|---|---|
-| `bin/hdshipd` | node（零依赖） | ~2300 | ① | 网关守护进程：队列、路由、派发、收获、看门狗 |
-| `bin/hdship` | bash | ~610 | ② | agent↔agent 接力 CLI：`send` / `done` / `collect` / `blocked` / `answer` |
+| `bin/hdship` | bash | ~610 | ① | agent↔agent 接力 CLI：`send` / `done` / `collect` / `blocked` / `answer` |
+| `bin/hdshipd` | node（零依赖） | ~2300 | ② | 网关守护进程：队列、路由、派发、收获、看门狗 |
 | `herdr-plugin/` | node | ~160 | ①② | agent 卡在权限对话框时弹桌面通知（替代轮询） |
 
-渠道适配器（`channels/*.mjs`）是 ① 的外挂部分：`feishu`、`telegram`、`process`。
+渠道适配器（`channels/*.mjs`）是 ② 的外挂部分：`feishu`、`telegram`、`process`。
 
 ## 快速开始
 
@@ -94,14 +94,83 @@ hdshipd channels        # 每个适配器暴露了哪些钩子、生效配置（
 hdshipd box list        # message-boxes 布局 + 每个会话 pane + 剩余容量
 ```
 
-发一条试试：
+发一条试试（先试 agent 接力，再试外部入口）：
 
 ```bash
+# ① agent → agent：把活交给隔壁 pane 的 agent，结果会落成文件
+hdship send w9:pF --task "看一下 x 分支为什么构建失败" --deadline 30m
+hdship status            # 看板
+hdship collect           # 对方 done 之后，取回 result.md
+
+# ② 外部 → agent：任何能发 HTTP 的东西都算一个渠道
 curl -s localhost:9292/ingress \
   -H "authorization: Bearer $(cat ~/.local/state/hdshipd/token)" \
   -H 'content-type: application/json' \
   -d '{"source":"webhook","thread":"deploy","body":"为什么最新构建挂了？","target":"w2:pC"}'
 ```
+
+## agent ↔ agent：任务接力
+
+上面 ① 是概览，这里是细节：一个请求的生命周期、六种典型场景、配套命令、以及三个诚实
+的限制。
+
+```
+A: hdship send w9:pF --task-file task.md --deadline 30m
+A: （结束这一轮 —— 这一步才是让 A 能被叫醒的关键）
+B: 干活，把结果写进 result.md，然后 hdship done <REQ>
+A: 被唤醒：“REQ-… done — /path/to/result.md”
+A: 读文件，而不是读聊天摘要
+```
+
+一个请求就是目录 `~/.local/state/hdship/req/<REQ>/`：
+`task.md`、`meta.json`、`result.md`、`DONE`，遇到权限对话框还有 `blocked.txt`。
+
+### 六种典型场景
+
+| 场景 | 为什么接给另一个 agent |
+|---|---|
+| **跳仓库**：改 web 和固件两边 | 对方 pane 的 cwd 就在那个仓库，有它的工具链和约定 |
+| **异构 agent 分工** | 写作交给 claude、本地工具链交给 agy，你这边没有那些能力 |
+| **长任务派发**（构建/回归/批量采集） | 派出去后你结束这一轮，不用干等；完成时回调把你叫醒 |
+| **上下文快满** | 独立的一块丢给新 pane，自己的上下文留给结论 |
+| **取证再判断** | 派对方去查证据，你拿到文件再写结论，而不是转述二手信息 |
+| **人工审批链** | 对方卡在权限对话框时，你读对话框、把选择权交回给人 |
+
+**不适合**：紧凑的「改一行 → 跑一次 → 看输出」循环。回调要等对方完成整轮（秒到分钟级），
+那种循环应该直接驱动终端：`herdr pane run <pane> "cmd"` + `herdr pane read <pane> --source recent-unwrapped`。
+
+### 配套命令
+
+```bash
+hdship status                      # 看板：REQ / 目标 / 状态 / 年龄 / 截止时间
+hdship collect                     # 取回已完成的 result.md 并标记已读
+hdship collect --wait 60 --json    # 阻塞等一分钟，机器可读
+hdship watch <REQ> --timeout 30m   # 阻塞直到 DONE（走 herdr 事件，不轮询文件）
+hdship inspect <pane>              # 结果不是不够，而是你看不懂时：三秒看清它的现场
+hdship blocked <pane>              # B 卡在权限对话框：只读地读出对话框内容
+hdship answer <pane> 1 --confirm   # 人已经决定了才用这个；没有 --confirm 会拒绝执行
+hdship gc --older-than 7d          # 清理旧请求（顺手回收没有 meta.json 的损坏目录）
+```
+
+### 三个诚实的限制
+
+1. **回调要等对方完成一整轮**。B 活着但很慢时，你只能 `status` 看过期，别用紧循环轮询。
+2. **B 死了或额度用完**，请求会停在 `waiting`，回调永远不会来 —— `hdship status` 会把它标成 overdue。
+3. **`blocked` 只能检测装有 herdr 集成的 agent**（`herdr integration status`）。否则状态读 `unknown`，回调不可靠。
+
+### 和网关的关系
+
+两者可以串起来，但职责不同：
+
+```
+外部消息 → hdshipd（队列/路由/重试）→ 会话 pane 里的 agent
+                                              │ 发现“这活得让另一个仓库的 agent 做”
+                                              ▼
+                                       hdship send（人/A↔B 接力）
+```
+
+不要把 `hdship send` 当队列用（它没有重试和幂等），也不要把网关当接力用（它面向外部来源，
+不处理「A 等 B」的语义）。
 
 ## 飞书接入
 
@@ -191,69 +260,6 @@ workspace  message-boxes
 
 容量三层上限（`perConversation`）：每渠道 12 个、全局 24 个、可用内存低于 4096MB 就拒绝再起。
 一个 agent pane 约 **220MB RSS**，所以内存地板才是真正保护机器的那个。空闲 120 分钟自动回收。
-
-## agent ↔ agent：任务接力
-
-上面 ② 是概览，这里是细节：一个请求的生命周期、六种典型场景、配套命令、以及三个诚实
-的限制。
-
-```
-A: hdship send w9:pF --task-file task.md --deadline 30m
-A: （结束这一轮 —— 这一步才是让 A 能被叫醒的关键）
-B: 干活，把结果写进 result.md，然后 hdship done <REQ>
-A: 被唤醒：“REQ-… done — /path/to/result.md”
-A: 读文件，而不是读聊天摘要
-```
-
-一个请求就是目录 `~/.local/state/hdship/req/<REQ>/`：
-`task.md`、`meta.json`、`result.md`、`DONE`，遇到权限对话框还有 `blocked.txt`。
-
-### 六种典型场景
-
-| 场景 | 为什么接给另一个 agent |
-|---|---|
-| **跳仓库**：改 web 和固件两边 | 对方 pane 的 cwd 就在那个仓库，有它的工具链和约定 |
-| **异构 agent 分工** | 写作交给 claude、本地工具链交给 agy，你这边没有那些能力 |
-| **长任务派发**（构建/回归/批量采集） | 派出去后你结束这一轮，不用干等；完成时回调把你叫醒 |
-| **上下文快满** | 独立的一块丢给新 pane，自己的上下文留给结论 |
-| **取证再判断** | 派对方去查证据，你拿到文件再写结论，而不是转述二手信息 |
-| **人工审批链** | 对方卡在权限对话框时，你读对话框、把选择权交回给人 |
-
-**不适合**：紧凑的「改一行 → 跑一次 → 看输出」循环。回调要等对方完成整轮（秒到分钟级），
-那种循环应该直接驱动终端：`herdr pane run <pane> "cmd"` + `herdr pane read <pane> --source recent-unwrapped`。
-
-### 配套命令
-
-```bash
-hdship status                      # 看板：REQ / 目标 / 状态 / 年龄 / 截止时间
-hdship collect                     # 取回已完成的 result.md 并标记已读
-hdship collect --wait 60 --json    # 阻塞等一分钟，机器可读
-hdship watch <REQ> --timeout 30m   # 阻塞直到 DONE（走 herdr 事件，不轮询文件）
-hdship inspect <pane>              # 结果不是不够，而是你看不懂时：三秒看清它的现场
-hdship blocked <pane>              # B 卡在权限对话框：只读地读出对话框内容
-hdship answer <pane> 1 --confirm   # 人已经决定了才用这个；没有 --confirm 会拒绝执行
-hdship gc --older-than 7d          # 清理旧请求（顺手回收没有 meta.json 的损坏目录）
-```
-
-### 三个诚实的限制
-
-1. **回调要等对方完成一整轮**。B 活着但很慢时，你只能 `status` 看过期，别用紧循环轮询。
-2. **B 死了或额度用完**，请求会停在 `waiting`，回调永远不会来 —— `hdship status` 会把它标成 overdue。
-3. **`blocked` 只能检测装有 herdr 集成的 agent**（`herdr integration status`）。否则状态读 `unknown`，回调不可靠。
-
-### 和网关的关系
-
-两者可以串起来，但职责不同：
-
-```
-外部消息 → hdshipd（队列/路由/重试）→ 会话 pane 里的 agent
-                                              │ 发现“这活得让另一个仓库的 agent 做”
-                                              ▼
-                                       hdship send（人/A↔B 接力）
-```
-
-不要把 `hdship send` 当队列用（它没有重试和幂等），也不要把网关当接力用（它面向外部来源，
-不处理「A 等 B」的语义）。
 
 ## 可靠性：三类「没反应」都踩过
 
