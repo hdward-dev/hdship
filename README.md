@@ -148,9 +148,9 @@ export async function send(ctx, row, text) { // 出站：回答回到这个 sour
 
 ```
 workspace  message-boxes
-  ├─ tab  2026产品研发部 · 5b98   → pane wH:p1   agent feishu-2026-5b98
-  ├─ tab  p2p-2dfe4d · 07e3       → pane wH:p2   agent feishu-p2p-2dfe4d-07e3
-  └─ tab  telegram-12345 · a1b2   → pane …
+  ├─ tab  产品讨论群 · 5b98        → pane wC:p1   agent feishu-oc-aaa-5b98
+  ├─ tab  p2p-a1b2c3 · 07e3        → pane wC:p2   agent feishu-p2p-a1b2c3-07e3
+  └─ tab  telegram-12345 · a1b2    → pane wC:p3   agent telegram-12345-a1b2
 ```
 
 命名分两套，因为 herdr 对 agent 名有限制（`[a-z0-9_-]`、小写、≤32 字符），而 tab 标签可以写中文：
