@@ -185,6 +185,34 @@ workspace  message-boxes
 
 还有一个容易忽略的点：**结果文件为空模板**（`根因：N/A / 改动：无`）会被当作没写，改从会话记录里取真实回答。
 
+## 让 agent 自己会用：`docs/agent-skill.md`
+
+网关给 agent 开了一个新入口，但 agent 本来不知道它存在。没有说明书时会出现两种典型浪费：
+自己在 pane 里 `grep` 一遗找出入口，或者重复造一个已经很完备的队列。
+
+所以仓库里带一份 agent 看的说明书（`docs/agent-skill.md`，安装后是
+`~/.agents/skills/hdship/SKILL.md`）：
+
+```bash
+hdship skills install     # symlink 到 ~/.claude/skills 和 ~/.codex/skills
+hdship skills status      # 确认已链接
+```
+
+`pi` / `agy` 直接从 `~/.agents/skills` 读，其他 agent 靠上面那些 symlink。
+
+里面写的是 agent 真正需要知道的东西，不是用户文档：
+
+| 内容 | 为什么 agent 需要 |
+|---|---|
+| `hdship send/done/collect` 的协议 | 否则它会把整段结论糊在聊天窗口里，而不是写进 `result.md` 让人读 |
+| `message-boxes` 布局与双命名规则 | 否则它会随便找个 pane 干活，污染用户正在用的会话 |
+| 权限对话框必须交给人 | 它现在知道 `hdship answer` 存在，但明白不能自己拍板 |
+| 三类失败的区分 | 看到 `agent_prompt_stalled` 和 `timeout` 知道是不同的两件事 |
+| token 不在 prompt 里 | 它不会去日志/session 里找凭据，也不会把它回显出来 |
+
+实际效果：agent 拿到任务后会先查 `hdship status` 看有没有重复请求，卡在权限对话框时
+会停下来告诉你“需要你点一下”，而不是默默重试或者猜一个选项。
+
 ## 安全
 
 - 网关只监听 `127.0.0.1`，`/ingress` 要 bearer token
@@ -237,6 +265,7 @@ docs/channels.md       适配器契约
 docs/agent-skill.md    agent 侧的说明书（SKILL.md）
 examples/              配置样例
 install.sh             安装 / 备份 / 提示后续步骤
+LICENSE                MIT
 ```
 
 ## 为什么代码长这样
@@ -248,3 +277,7 @@ install.sh             安装 / 备份 / 提示后续步骤
 - **超时只中断一次，不重发**：往忙着的 agent 里塞 prompt 是反效果
 - **收获要看 `stopReason`**：`toolUse` 是过程评论，不是答案
 - **看门狗看 session 文件增长**，不看状态位 —— 卡死的 pane 会一直自称 `working`
+
+## License
+
+[MIT](LICENSE)
