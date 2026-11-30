@@ -1,37 +1,64 @@
 # hdship
 
-把**外部消息**（飞书 / Telegram / 任意 HTTP webhook）送进你在 [herdr](https://herdr.dev) 里跑着的 AI agent，再把回答送回原会话；另外还有一条 **agent ↔ agent 的任务接力**通道。
+把 [herdr](https://herdr.dev) 里的 AI agent 和外面的世界连起来：**外部消息能进来，agent 之间能互相派活。**
+
+## 简介
+
+hdship 不是又一个 agent 框架。它给**已经在 herdr 里跑着的 agent** 补上两个方向的通信缺口：
+
+| | 功能 | 通信方向 | 一句话 |
+|---|---|---|---|
+| **①** | **外部消息渠道** | 人 → agent → 人 | 飞书 / Telegram / webhook 的消息进入 agent，回答送回原会话 |
+| **②** | **agent 之间的消息交互** | agent ↔ agent | A 把任务交给 B，B 把结果写进文件并回调，A 醒来读文件 |
+
+两者共用同一套底子（herdr 的 pane、一个 SQLite 队列、「结果落文件」的约定），但解决的是两种完全不同的失败模式：
+
+- **①** 缺的是**入口**。herdr 是终端里的工作台：每个 agent 活在自己的 pane，能在任意目录跑命令、改代码 —— 但你一离开电脑就指挥不动它。
+- **②** 缺的是**交付通道**。两个 agent 之间没有交货的地方，只能靠人在中间转述，或者把大段结论糊进聊天窗口。
+
+### ① 外部消息渠道
 
 ```
-飞书群/私聊  ──┐
-Telegram     ──┼─►  hdshipd（网关）  ──►  herdr 里的 agent pane  ──►  结果
-HTTP webhook ──┘         │                      ▲                    │
-                         └──────────────────────┴────────────────────┘
-                              SQLite 队列 / 幂等 / 重试 / 看门狗
+飞书（长连接） / Telegram / 任意 HTTP webhook
+        │
+        ▼
+   hdshipd   SQLite 队列 · 幂等键 · 路由 · 重试 · 看门狗
+        │  herdr agent prompt
+        ▼
+   agent pane   ──►   回答 / 流式卡片   ──►   回到原会话
 ```
 
-## 它解决什么问题
+- **入站**：消息 → 队列（幂等键去重）→ `herdr agent prompt` → agent 干活
+- **出站**：回答回到原来那个窗口；飞书会边跑边刷流式卡片，长文自动分片
+- **隔离**：一个会话一个 pane，互不干扰；渠道 pane 全在 `message-boxes` workspace 里
+- **不靠公网**：飞书走 WebSocket 长连接，不需要公网 IP、不用 webhook、不用内网穿透
+- **渠道可插拔**：一个 `.mjs` 文件就是一个渠道，热加载；不想写 JS 就用 `process` 适配器（任何能打印 JSON 行的脚本）
 
-herdr 是一个终端里的多 agent 工作台：每个 agent 活在自己的 pane 里，能在任意目录干活、跑命令、改代码。但它**没有对外入口** —— 你离开电脑就指挥不动它。
+### ② agent 之间的消息交互
 
-hdshipd 补的就是这个入口：
+```
+A（pane 1）── hdship send <target> ──►  B（pane 2）
+    ▲                                        │
+    └──── 回调 + result.md（走文件）◄───────┘
+```
 
-- **入站**：外部消息 → SQLite 队列 → `herdr agent prompt` → agent 干活
-- **出站**：agent 的回答 → 回到原来那个聊天窗口（飞书还会边跑边刷流式卡片）
-- **隔离**：一个会话一个 pane，互不干扰；所有渠道 pane 都在 `message-boxes` 这个 workspace 里
-- **不依赖公网**：飞书走长连接，不需要公网 IP、不用 webhook、不用内网穿透
+- **任务走 herdr，结果走文件**：不把结论贴进聊天窗口（会被截断、会被后续消息冲掉、无法 diff）
+- **A 结束这一轮才算交出去**：这是 A 能被回调叫醒的前提，而不是阻塞干等
+- **能跨的东西**：跨 pane、跨仓库（对方 cwd 就在那里）、跨 agent 类型（pi / claude / agy…）
+- **验收时有手段**：`status` 看板、`watch` 阻塞等、`inspect` 看对方现场、`blocked`/`answer` 处理权限对话框
+- **人始终在环路里**：`answer` 不加 `--confirm` 会直接拒绝执行
 
-同时 `hdship` 这个 CLI 解决另一半问题：**agent 之间怎么交接任务**。A 派活给 B，B 把结果写进文件回调，A 醒来读文件 —— 而不是把一大段结论糊在聊天窗口里。
+选哪一个：外部来的人问用 ①，agent 之间交货用 ②。两者可以串（①的会话 pane 里发现该找另一个仓库的 agent，就发起 ②）。
 
 ## 三个组件
 
-| 组件 | 语言 | 行数 | 职责 |
-|---|---|---|---|
-| `bin/hdshipd` | node（零依赖） | ~2300 | 网关守护进程：队列、路由、派发、收获、看门狗 |
-| `bin/hdship` | bash | ~610 | agent↔agent 接力 CLI：`send` / `done` / `collect` / `blocked` / `answer` |
-| `herdr-plugin/` | node | ~160 | herdr 插件：agent 卡在权限对话框时弹桌面通知（替代轮询） |
+| 组件 | 语言 | 行数 | 对应功能 | 职责 |
+|---|---|---|---|---|
+| `bin/hdshipd` | node（零依赖） | ~2300 | ① | 网关守护进程：队列、路由、派发、收获、看门狗 |
+| `bin/hdship` | bash | ~610 | ② | agent↔agent 接力 CLI：`send` / `done` / `collect` / `blocked` / `answer` |
+| `herdr-plugin/` | node | ~160 | ①② | agent 卡在权限对话框时弹桌面通知（替代轮询） |
 
-再往外是**可插拔的渠道适配器**（`channels/*.mjs`）：`feishu`、`telegram`、`process`（任何能打印 JSON 行的脚本都算一个渠道）。
+渠道适配器（`channels/*.mjs`）是 ① 的外挂部分：`feishu`、`telegram`、`process`。
 
 ## 快速开始
 
@@ -167,13 +194,8 @@ workspace  message-boxes
 
 ## agent ↔ agent：任务接力
 
-网关解决「外面的人怎么找到你」，`hdship` 解决「两个 agent 怎么交付」。
-场景：**A 需要一个只有 B 才能干或只有 B 那边才有上下文的活**。
-
-### 为什么不直接把话说完
-
-把结论一大段贴回聊天窗口有三层代价：会被截断、会被后续消息冲掉、无法被引用或 diff。
-所以 `hdship` 把**任务走 herdr，结果走文件**：
+上面 ② 是概览，这里是细节：一个请求的生命周期、六种典型场景、配套命令、以及三个诚实
+的限制。
 
 ```
 A: hdship send w9:pF --task-file task.md --deadline 30m
