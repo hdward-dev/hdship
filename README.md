@@ -57,7 +57,7 @@ A（pane 1）── hdship send <target> ──►  B（pane 2）
 | `bin/hdship` | bash | ~640 | ① | agent↔agent 接力 CLI：`send` / `done` / `collect` / `blocked` / `answer` |
 | `bin/hdshipd` | node（零依赖） | ~2300 | ② | 网关守护进程：队列、路由、派发、收获、看门狗 |
 | `bin/hdship-backend` | node（零依赖） | ~430 | ①② | 运行时接缝：一个接口，同时认识 `hc`（桌面版）和 `herdr` |
-| `herdr-plugin/` | node | ~160 | ①② | agent 卡在权限对话框时弹桌面通知（替代轮询） |
+| `herdr-plugin/` | node | ~160 | ①② | herdr 插件：**所有** pane 的 blocked/done 桌面通知 + 手动开关 |
 
 渠道适配器（`channels/*.mjs`）是 ② 的外挂部分：`feishu`、`telegram`、`process`。
 
@@ -314,7 +314,10 @@ progress: 0..100
 ```
 
 只在**进入** blocked 的那一次弹（事件流会重复上报同一状态，去重过），标题里带上 `kind`
-和 `msg`，正文给出行处理命令。herdr 的插件仍然可用，两者不冲突。
+和 `msg`，正文给出行处理命令。
+
+herdr 的插件仍然可用 —— 但它管的是**所有** herdr pane，网关只管自己的会话，所以同一个会话 pane
+卡住时两边会各弹一条。职责划分、以及三种去重做法，见 [docs/notifications.md](docs/notifications.md)。
 
 ```sh
 hdshipd notify-test     # 发一条试试，验证 notify-send / dbus-send 链路
@@ -455,6 +458,7 @@ bin/hdship-backend     运行时接缝（hc / herdr）
 channels/              内置渠道适配器（热的，改完即生效）
 herdr-plugin/          herdr 通知插件（agent 卡住时弹窗）
 docs/channels.md       适配器契约
+docs/notifications.md  两个通知来源的边界
 docs/agent-skill.md    agent 侧的说明书（SKILL.md）
 examples/              配置样例
 install.sh             安装 / 备份 / 提示后续步骤
