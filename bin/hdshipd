@@ -39,8 +39,6 @@ const CONF_DIR = process.env.HDSHIPD_CONFIG_DIR ?? path.join(HOME, ".config/hdsh
 const CONF_FILE = path.join(CONF_DIR, "config.json");
 const HERDR_BIN = process.env.HERDR_BIN_PATH ?? process.env.HERDR_BIN ?? "herdr";
 const SOCK = process.env.HERDR_SOCKET_PATH ?? path.join(HOME, ".config/herdr/herdr.sock");
-// The backend sees the selected runtime through this variable (see hdship-backend).
-if (process.env.HDSHIP_BACKEND === undefined) process.env.HDSHIP_BACKEND = "hc";
 
 const DIRS = {
   inbox: path.join(STATE, "inbox"),
@@ -127,12 +125,17 @@ function loadConfig() {
   } catch (err) {
     throw new Error(`config is not valid JSON: ${CONF_FILE} — ${err.message}`);
   }
-  return {
+  const merged = {
     ...DEFAULT_CONFIG,
     ...cfg,
     outbound: { ...DEFAULT_CONFIG.outbound, ...(cfg.outbound ?? {}) },
     channels: { ...DEFAULT_CONFIG.channels, ...(cfg.channels ?? {}) },
   };
+
+  // One place decides which runtime the backend child will drive.
+  // An explicit HDSHIP_BACKEND in the environment wins over the config file.
+  if (!process.env.HDSHIP_BACKEND) process.env.HDSHIP_BACKEND = String(cfg.backend ?? "hc");
+  return merged;
 }
 
 // ─────────────────────────────── logging ───────────────────────────────
@@ -1475,7 +1478,6 @@ function startHttp(cfg, gw) {
 async function run() {
   const cfg = loadConfig();
   // The backend child process reads this; set it before anything calls out.
-  process.env.HDSHIP_BACKEND = String(cfg.backend ?? "hc");
   syncTokenFile(cfg);
   const db = openDb();
   db.exec("update messages set state='queued' where state='inflight'"); // crashed mid-turn
@@ -1697,6 +1699,7 @@ function channelPane(targets, channel) {
 }
 
 async function boxList() {
+  loadConfig(); // resolves HDSHIP_BACKEND from config before the first backend call
   const targets = await boxTargets();
   const j = await bk(["backend"]);
   log(`backend: ${j.backend ?? "?"} — ${targets.length} target(s)`);
@@ -1949,25 +1952,6 @@ async function resolvePaneForDispatch(cfg, row, q) {
   }
 
   return provision(String(row.source));
-}
-
-async function boxConversations() {
-  const db = openDb();
-  const rows = db.prepare("select * from conversations order by last_used_at desc").all();
-  db.close();
-  log(rows.length === 0 ? "per-conversation panes: none" : `per-conversation panes: ${rows.length}`);
-  for (const c of rows) {
-    const mins = Math.round((Date.now() - Number(c.last_used_at)) / 60000);
-    log(`  ${String(c.label).padEnd(26)} ${c.pane.padEnd(8)} ${c.channel}/${String(c.thread).slice(0, 26)} (idle ${mins}m)`);
-  }
-  // Capacity, so "how many more can I have" needs no guessing.
-  const cfg = loadConfig();
-  const pc = cfg.perConversation ?? {};
-  const free = freeMemoryMb();
-  log(`capacity: ${rows.length}/${Number(pc.maxTotal) || 24} total, ` +
-    `${Number(pc.maxPerChannel) || 12}/channel, ` +
-    `${free === null ? "?" : `${free}MB`} free (floor ${Number(pc.minFreeMb) || 0}MB), ` +
-    `~220MB per pane`);
 }
 
 async function boxClose(target) {
@@ -2236,7 +2220,7 @@ switch (cmd) {
   case "box": {
     const sub = process.argv[3];
     const rest = process.argv.slice(4);
-    if (sub === "list" || !sub) { await boxList(); await boxConversations(); break; }
+    if (sub === "list" || !sub) { await boxList(); break; }
     if (sub === "ensure") {
       await boxEnsure(rest[0], {
         kind: rest.includes("--kind") ? rest[rest.indexOf("--kind") + 1] : "pi",
