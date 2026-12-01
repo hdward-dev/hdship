@@ -44,7 +44,7 @@ A（pane 1）── hdship send <target> ──►  B（pane 2）
 
 - **入站**：消息 → 队列（幂等键去重）→ `herdr agent prompt` → agent 干活
 - **出站**：回答回到原来那个窗口；飞书会边跑边刷流式卡片，长文自动分片
-- **隔离**：一个会话一个 pane，互不干扰；渠道 pane 全在 `message-boxes` workspace 里
+- **隔离**：一个会话一个目标（herdr 下是 pane，hc 下是 terminal），互不干扰；渠道目标全在 `message-boxes` 里
 - **不靠公网**：飞书走 WebSocket 长连接，不需要公网 IP、不用 webhook、不用内网穿透
 - **渠道可插拔**：一个 `.mjs` 文件就是一个渠道，热加载；不想写 JS 就用 `process` 适配器（任何能打印 JSON 行的脚本）
 
@@ -91,9 +91,10 @@ hdshipd install-service
 systemctl --user daemon-reload && systemctl --user enable --now hdshipd
 
 # 3. 自检
-hdshipd doctor          # 环境、pane、适配器、队列
+hdshipd doctor          # 环境、后端、适配器、队列
 hdshipd channels        # 每个适配器暴露了哪些钩子、生效配置（密钥脱敏）
-hdshipd box list        # message-boxes 布局 + 每个会话 pane + 剩余容量
+hdshipd box list        # 会话目标 + 剩余容量
+hdship-backend backend  # 当前驱动 hc 还是 herdr
 ```
 
 发一条试试（先试 agent 接力，再试外部入口）：
@@ -284,26 +285,31 @@ hdshipd doctor             # backend 一行
 
 ## 消息落在哪：`message-boxes`
 
-外部消息不会劫持你正在用的 pane。每个会话在 `message-boxes` 这个 workspace 里拿自己的 pane：
+外部消息不会劫持你正在用的 pane。每个会话拿自己的目标，互不干扰：
 
 ```
-workspace  message-boxes
+herdr（经典服务）workspace  message-boxes
   ├─ tab  产品讨论群 · 5b98        → pane wC:p1   agent feishu-oc-aaa-5b98
   ├─ tab  p2p-a1b2c3 · 07e3        → pane wC:p2   agent feishu-p2p-a1b2c3-07e3
   └─ tab  telegram-12345 · a1b2    → pane wC:p3   agent telegram-12345-a1b2
+
+hc（herdr-core）terminals
+  ├─ t3   feishu-oc-aaa-5b98       pi
+  ├─ t4   feishu-p2p-a1b2c3-07e3   pi
+  └─ t5   telegram-12345-a1b2      pi
 ```
 
-命名分两套，因为 herdr 对 agent 名有限制（`[a-z0-9_-]`、小写、≤32 字符），而 tab 标签可以写中文：
+两种运行时都只接受一个**机器名**，后端层负责把它变成 pane 或 terminal。命名分两套，因为运行时对名字有限制（`[a-z0-9_-]`、小写、≤32 字符），而给人看的标签可以写中文：
 
 | 用途 | 例子 |
 |---|---|
-| agent 名（herdr 要求） | `feishu-oc-aaa-d340` |
-| tab 标签（给人看） | `测试群A · d340` |
+| 机器名（运行时要求） | `feishu-oc-aaa-d340` |
+| 标签（给人看） | `测试群A · d340` |
 
-**什么都不用预建**。workspace、tab、pane、agent 任何一层缺失（第一次来消息、herdr 重启、你手动关掉了）都会按需重建；pane 还在但 agent 死了，会在原 pane 里重启它。
+**什么都不用预建**。workspace、tab、pane、terminal、agent 任何一层缺失（第一次来消息、运行时重启、你手动关掉了）都会按需重建；目标还在但 agent 死了，会在原地重启它。
 
 容量三层上限（`perConversation`）：每渠道 12 个、全局 24 个、可用内存低于 4096MB 就拒绝再起。
-一个 agent pane 约 **220MB RSS**，所以内存地板才是真正保护机器的那个。空闲 120 分钟自动回收。
+一个 agent 约 **220MB RSS**，所以内存地板才是真正保护机器的那个。空闲 120 分钟自动回收。
 
 ## 可靠性：三类「没反应」都踩过
 
@@ -345,7 +351,7 @@ hdship skills status      # 确认已链接
 | 内容 | 为什么 agent 需要 |
 |---|---|
 | `hdship send/done/collect` 的协议 | 否则它会把整段结论糊在聊天窗口里，而不是写进 `result.md` 让人读 |
-| `message-boxes` 布局与双命名规则 | 否则它会随便找个 pane 干活，污染用户正在用的会话 |
+| `message-boxes` 布局与双命名规则 | 否则它会随便找个 pane / terminal 干活，污染用户正在用的会话 |
 | 权限对话框必须交给人 | 它现在知道 `hdship answer` 存在，但明白不能自己拍板 |
 | 三类失败的区分 | 看到 `agent_prompt_stalled` 和 `timeout` 知道是不同的两件事 |
 | token 不在 prompt 里 | 它不会去日志/session 里找凭据，也不会把它回显出来 |
@@ -363,12 +369,13 @@ hdship skills status      # 确认已链接
 ## 排障速查
 
 ```bash
-hdshipd doctor                    # 环境 / pane / 适配器 / 队列
+hdship-backend backend            # 当前驱动哪个运行时（hc / herdr）
+hdshipd doctor                    # 环境 / 后端 / 适配器 / 队列
 hdshipd channels                  # 适配器钩子 + 生效配置（密钥脱敏）
-hdshipd box list                  # 会话 pane + 容量
-hdshipd stuck-check               # 每个 working pane 是否在产出（只读）
+hdshipd box list                  # 会话目标 + 容量
+hdshipd stuck-check               # 每个 working 目标是否在产出（只读）
 hdshipd preview-prompt <thread>   # agent 到底会收到什么 prompt
-hdshipd progress-preview <pane>   # 流式卡片会显示什么
+hdshipd progress-preview <target> # 流式卡片会显示什么
 hdshipd reload                    # 重扫适配器目录
 hdshipd blocked-notify            # 立刻发一次「卡住了」回告
 hdshipd config                    # 生效的完整配置
@@ -378,14 +385,15 @@ hdshipd config                    # 生效的完整配置
 
 | 日志 | 含义 |
 |---|---|
+| `hdshipd up … backend=` | 启动时选定的运行时 |
 | `[feishu] long connection ready` | 长连接建立 |
 | `[feishu] mention gate: …` | 启动时装载的 @ 门禁与触发名单 |
 | `[feishu] chat policies: …` | 每个群的策略 |
 | `ignored group message … mentions=[…] triggers=…` | 消息到了但被门禁挡掉（含正文预览，能自证原因） |
-| `defer <id>: <pane> is working` | 目标 pane 忙，退避重试 |
+| `defer <id>: <target> is working` | 目标忙，退避重试 |
 | `harvested <id> … — no result file` | agent 没回传，网关自己捞的 |
 | `stuck pane …: no session growth for Nm — esc sent` | 看门狗动手了 |
-| `watching <pane> for progress` | 开始监控一个可能卡死的 pane |
+| `watching <target> for progress` | 开始监控一个可能卡死的目标 |
 
 ## 依赖与约束
 
