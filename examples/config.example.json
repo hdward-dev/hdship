@@ -74,5 +74,10 @@
   "progressIntervalMs": 1500,
   "progressMaxChars": 6000,
   "eventWatch": true,
-  "resultPollMs": 1000
+  "resultPollMs": 1000,
+  "notifications": {
+    "enabled": true,
+    "onBlocked": true,
+    "onDone": false
+  }
 }

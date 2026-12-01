@@ -26,6 +26,7 @@
 import { spawn } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { connect } from "node:net";
+import { createInterface } from "node:readline";
 import path from "node:path";
 import os from "node:os";
 
@@ -79,6 +80,20 @@ function jsonOf(text) {
   return null;
 }
 
+/** hc's \`status\` is a record, herdr's is a string. Reduce both to our vocabulary. */
+function statusParts(raw) {
+  if (raw && typeof raw === "object") {
+    return {
+      status: normaliseStatus(raw.state),
+      kind: String(raw.kind ?? ""),
+      msg: String(raw.msg ?? ""),
+      title: String(raw.title ?? ""),
+      progress: typeof raw.progress === "number" ? raw.progress : null,
+    };
+  }
+  return { status: normaliseStatus(raw), kind: "", msg: "", title: "", progress: null };
+}
+
 /** Normalise whatever an agent runtime calls "state" into our vocabulary. */
 function normaliseStatus(raw) {
   const s = String(raw ?? "").toLowerCase();
@@ -103,8 +118,10 @@ const hc = {
       id: t.address,
       name: t.name ?? "",
       agent: t.agent ?? "",
-      status: normaliseStatus(t.status ?? t.state),
+      status: statusParts(t.status ?? t.state).status,
       rawStatus: t.status ?? t.state ?? "",
+      statusKind: statusParts(t.status ?? t.state).kind,
+      statusMsg: statusParts(t.status ?? t.state).msg,
       cwd: t.cwd ?? "",
       labels: t.labels ?? {},
       pid: t.foreground?.pid ?? t.pid ?? 0,
@@ -126,7 +143,7 @@ const hc = {
       id,
       name: t.name ?? listed?.name ?? "",
       agent: t.agent ?? listed?.agent ?? "",
-      status: listed?.status ?? normaliseStatus(t.status ?? t.state),
+      status: listed?.status ?? statusParts(t.status ?? t.state).status,
       cwd: t.cwd ?? "",
       labels: t.labels ?? {},
       pid: t.foreground?.pid ?? t.pid ?? 0,
@@ -214,10 +231,41 @@ const hc = {
     return { ok: r.code === 0 };
   },
 
-  events({ terminal = "", once = false } = {}) {
+  events({ terminal = "" } = {}) {
     const args = ["events", "--json"];
     if (terminal) args.push("--terminal", terminal);
-    return spawn(HC_BIN, args, { stdio: ["ignore", "pipe", "pipe"] });
+    const child = spawn(HC_BIN, args, { stdio: ["ignore", "pipe", "pipe"] });
+
+    // hc emits JSON-RPC wrappers: params.type === "status", and the state lives
+    // in params.data.status. Rewrite each into our one-line shape so the daemon
+    // never has to know which runtime it is talking to.
+    const rl = createInterface({ input: child.stdout });
+    rl.on("line", (line) => {
+      const t = line.trim();
+      if (!t.startsWith("{")) return;
+      let j;
+      try { j = JSON.parse(t); } catch { return; }
+
+      if (Array.isArray(j.terminals)) {
+        // First frame is a full snapshot; emit each terminal's status once.
+        for (const term of j.terminals) {
+          const st = term.status && typeof term.status === "object"
+            ? term.status
+            : { state: term.status ?? term.state };
+          if (st?.state) {
+            out({ type: "status", terminal: term.address, status: normaliseStatus(st.state), kind: st.kind ?? "", msg: st.msg ?? "" });
+          }
+        }
+        return;
+      }
+
+      const p = j.params;
+      if (!p || p.type !== "status") return;
+      const st = p.data?.status ?? {};
+      if (!st.state) return;
+      out({ type: "status", terminal: p.terminal, status: normaliseStatus(st.state), kind: st.kind ?? "", msg: st.msg ?? "" });
+    });
+    return child;
   },
 };
 
@@ -363,7 +411,7 @@ const herdr = {
         if(status) process.stdout.write(JSON.stringify({type:"status",terminal:m.params?.pane_id??m.data?.pane_id,status})+"\\n");
       }});
       s.on("error",()=>process.exit(0));`;
-    return spawn(process.execPath, ["-e", script], { stdio: ["ignore", "pipe", "pipe"] });
+    return spawn(process.execPath, ["-e", script], { stdio: ["ignore", "inherit", "inherit"] });
   },
 };
 
@@ -456,7 +504,6 @@ try {
 
     case "events": {
       const child = await impl.events({ terminal: argsAfter(argv, "--terminal") ?? "" });
-      child.stdout.pipe(process.stdout);
       child.stderr.pipe(process.stderr);
       child.on("close", (code) => process.exit(code ?? 0));
       break;

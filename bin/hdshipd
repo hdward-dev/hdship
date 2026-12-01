@@ -22,7 +22,7 @@
  * handoff (send/done/collect/blocked/answer). This owns the outside world.
  */
 import { createServer } from "node:http";
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { connect } from "node:net";
 import { DatabaseSync } from "node:sqlite";
 import fs from "node:fs";
@@ -103,6 +103,9 @@ const DEFAULT_CONFIG = {
   // A pane that reports `working` but writes nothing to its session is dead in
   // every way that matters. Escape first, then restart the agent.
   stuckPane: { enabled: true, escAfterMinutes: 20, killAfterMinutes: 25 },
+  // Desktop toast when an agent blocks (either runtime). The herdr plugin does
+  // this for herdr panes; this covers hc, which has no plugin surface.
+  notifications: { enabled: true, onBlocked: true, onDone: false },
   eventWatch: true,
   resultPollMs: 1000,
 };
@@ -305,6 +308,33 @@ function makeFiles() {
       return { id, path: target, size: buffer.length };
     },
   };
+}
+
+// ─────────────────────────── desktop notifications ───────────────────────────
+//
+// The herdr plugin can only fire on herdr's `pane.agent_status_changed`. hc
+// reports `blocked` too — with a kind (permission / question / auth) — but only
+// on its event stream and in `hc ls`. So the gateway raises the notification
+// itself, using the OS, and it works on either runtime.
+
+function notifyDesktop(title, body, urgency = "normal") {
+  const level = urgency === "critical" ? "critical" : "normal";
+  const ns = spawnSync("notify-send", ["-a", "hdshipd", "-u", level, "-t", "8000", title, body], { stdio: "ignore" });
+  if (ns.error == null && ns.status === 0) return true;
+
+  const dbus = spawnSync("dbus-send", [
+    "--session", "--type=method_call",
+    "--dest=org.freedesktop.Notifications",
+    "/org/freedesktop/Notifications",
+    "org.freedesktop.Notifications.Notify",
+    "string:hdshipd", "uint32:0", "string:",
+    `string:${title}`, `string:${body}`,
+    "array:string:", "dict:string:string:", "int32:8000",
+  ], { stdio: "ignore" });
+  if (dbus.error == null && dbus.status === 0) return true;
+
+  warn(`desktop notification dropped (no notify-send or dbus-send): ${title}`);
+  return false;
 }
 
 // ─────────────────────────── agent runtime (backend) ───────────────────────────
@@ -966,6 +996,11 @@ function startEventWatch(cfg, db) {
   let child = null;
   let restartTimer = null;
   let stopped = false;
+  const lastNotice = new Map();  // terminal -> last status we notified about
+  const PANES_HINT = (p) => {
+    const base = process.env.HDSHIP_BACKEND === "herdr" ? "hdship blocked" : "hdship blocked";
+    return `处理：${base} ${p} → hdship answer ${p} <键> --confirm`;
+  };
 
   const start = () => {
     if (stopped) return;
@@ -987,6 +1022,26 @@ function startEventWatch(cfg, db) {
         if (!pane || !status) continue;
         insert.run(MONO(), pane, "status", status, line);
         log(`event ${pane} → ${status}`);
+
+        // Notify a human, but only on the transition into blocked — the event
+        // stream repeats statuses freely and nobody wants the same toast twice.
+        const note = cfg.notifications ?? {};
+        if (note.enabled === false) continue;
+        if (status === "blocked" && note.onBlocked !== false && lastNotice.get(pane) !== "blocked") {
+          lastNotice.set(pane, "blocked");
+          const kind = String(j.kind ?? "");
+          notifyDesktop(
+            "agent 卡住了，需要你确认",
+            `${pane}${kind ? ` · ${kind}` : ""}${j.msg ? ` — ${String(j.msg).slice(0, 120)}` : ""}\n${PANES_HINT(pane)}`,
+            "critical",
+          );
+        } else if (status !== "blocked") {
+          lastNotice.delete(pane);
+          if (status === "done" && note.onDone === true && lastNotice.get(pane) !== "done") {
+            lastNotice.set(pane, "done");
+            notifyDesktop("agent 完成了", `${pane}\n${PANES_HINT(pane)}`, "normal");
+          }
+        }
       }
     });
     child.stderr.on("data", () => { /* runtime noise stays out of our log */ });
@@ -2013,6 +2068,15 @@ function syncTokenFile(cfg) {
   }
 }
 
+async function notifyTest() {
+  const cfg = loadConfig();
+  const n = cfg.notifications ?? {};
+  log(`notifications: enabled=${n.enabled !== false} onBlocked=${n.onBlocked !== false} onDone=${n.onDone === true}`);
+  const okRun = notifyDesktop("hdshipd 通知自检", "看到这条说明桌面通知链路可用。", "normal");
+  log(okRun ? "notifyDesktop: sent" : "notifyDesktop: failed (no notify-send / dbus-send)");
+  process.exit(okRun ? 0 : 1);
+}
+
 async function previewPrompt(thread) {
   const cfg = loadConfig();
   const row = {
@@ -2180,6 +2244,7 @@ Commands
   hdshipd box gc               reclaim idle conversation panes now
   hdshipd blocked-notify       send pending "stuck behind a dialog" notices now
   hdshipd stuck-check          show which working panes are producing vs silent
+  hdshipd notify-test          fire one desktop notification (checks the path)
   hdshipd preview-prompt [thread] [body]
                                print the exact prompt an agent would receive
   hdshipd box ensure <channel> --per-thread --write
@@ -2215,6 +2280,7 @@ switch (cmd) {
   case "blocked-notify": await blockedNotifyNow(); break;
   case "stuck-check": await stuckCheck(); break;
   case "preview-prompt": await previewPrompt(process.argv[3]); break;
+  case "notify-test": await notifyTest(); break;
   case "progress-preview": await progressPreview(process.argv[3], process.argv[4] === "--chars" ? process.argv[5] : 6000); break;
   case "progress-watch": await progressWatch(process.argv[3], process.argv[4] === "--seconds" ? process.argv[5] : 20); break;
   case "box": {

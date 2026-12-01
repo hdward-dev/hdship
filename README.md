@@ -296,10 +296,34 @@ where = "message-boxes / feishu-oc-aaa-5b98"
 这样网关建出来的会话就落在桌面版的 `message-boxes` 空间里，和其它 terminal 一样可见、可点进去接管。
 `herdr.space` / `herdr.tab` 两个 id 由桌面版自己分配，我们不伪造。
 
+### 通知：网关自己发，两种运行时一致
+
+herdr 有插件事件，hc 没有插件面 —— 但 hc 的 `Status` 记录比她更细：
+
+```
+state:    idle, working, done, blocked, error
+kind:     permission / question / auth     ← 只在 blocked 时给
+msg:      程序自己说的话
+progress: 0..100
+```
+
+所以桌面通知由网关直接发（`notify-send`，没有就退到 `dbus-send`），与运行时无关：
+
+```json
+"notifications": { "enabled": true, "onBlocked": true, "onDone": false }
+```
+
+只在**进入** blocked 的那一次弹（事件流会重复上报同一状态，去重过），标题里带上 `kind`
+和 `msg`，正文给出行处理命令。herdr 的插件仍然可用，两者不冲突。
+
+```sh
+hdshipd notify-test     # 发一条试试，验证 notify-send / dbus-send 链路
+```
+
 ### hc 上已知的降级
 
 - **没有 transcript 路径**。`herdr` 会告诉你 agent 的会话 jsonl 在哪，网关能直接从里面捞最后一条 `stopReason: "stop"` 的回答；`hc` 不暴露这个，所以结果收获退化为「结果文件 → 屏幕尾部（带质量门）」。
-- **卡住通知只到网关**。桌面弹窗那个插件依赖 herdr 的 `pane.agent_status_changed`，hc 下没有等价事件；所以在 hc 上「agent 卡住了」只能靠 `blockedTimeout` 发消息回告，没有系统通知。
+- **没有插件面**。herdr 的桌面弹窗插件挂的是 `pane.agent_status_changed` 事件，hc 没有插件机制 —— 所以通知改由网关自己发（见下），效果一样。
 
 ## 消息落在哪：`message-boxes`
 
@@ -396,6 +420,7 @@ hdshipd preview-prompt <thread>   # agent 到底会收到什么 prompt
 hdshipd progress-preview <target> # 流式卡片会显示什么
 hdshipd reload                    # 重扫适配器目录
 hdshipd blocked-notify            # 立刻发一次「卡住了」回告
+hdshipd notify-test               # 验证桌面通知链路（notify-send / dbus-send）
 hdshipd config                    # 生效的完整配置
 ```
 
