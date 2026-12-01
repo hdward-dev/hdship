@@ -307,3 +307,6 @@ HDSHIP_BACKEND=herdr hdship status   # 临时切到另一个
 一处差异值得记住：`hc` 上 `hdship inspect` 不会显示 session 路径（它不暴露 transcript），
 所以「结果不是不够、而是你看不懂」时，只能靠 `inspect` 里的输出尾部判断；
 `herdr` 上则会直接给出会话 jsonl 的位置。
+
+一个小细节：网关在 hc 上建的目标会带一个 `where="message-boxes / <会话名>"` 的 label，
+那是桌面版界面分组的依据。你手动 `hc run` 起的终端如果不带 `where`，在界面上会散着不在那个空间里。

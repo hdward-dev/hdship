@@ -35,6 +35,8 @@ const HC_BIN = process.env.HDSHIP_HC_BIN || "hc";
 const HERDR_BIN = process.env.HERDR_BIN_PATH || process.env.HERDR_BIN || "herdr";
 const HERDR_SOCK = process.env.HERDR_SOCKET_PATH || path.join(HOME, ".config/herdr/herdr.sock");
 const HERDR_BOX = process.env.HDSHIP_BOX_LABEL || "message-boxes";
+// hc groups terminals by a `where` label; the daemon's label name is reused.
+const BOX_LABEL = HERDR_BOX;
 
 const out = (o) => process.stdout.write(JSON.stringify(o) + "\n");
 const die = (msg, extra = {}) => {
@@ -189,12 +191,20 @@ const hc = {
 
   async open({ name, cwd = HOME, kind = "pi", labels = {} }) {
     const args = ["run", "--bg", "--json", "--name", name, "--cwd", cwd];
-    for (const [k, v] of Object.entries(labels)) args.push("--label", `${k}=${v}`);
+    // hc has no space/tab primitive, but the herdr desktop app groups terminals
+    // by the `where` label ("space / tab"). Setting it is what makes our
+    // conversation terminals appear under message-boxes in the UI instead of
+    // floating ungrouped.
+    const where = labels.where ?? `${BOX_LABEL} / ${name}`;
+    args.push("--label", `where=${where}`);
+    for (const [k, v] of Object.entries(labels)) {
+      if (k !== "where") args.push("--label", `${k}=${v}`);
+    }
     args.push(kind);
     const r = await run(HC_BIN, args, { timeoutMs: 60000 });
     if (r.code !== 0) return { ok: false, error: r.stderr.trim() || "hc run failed" };
     const j = jsonOf(r.stdout) ?? {};
-    return { ok: true, id: j.address ?? "", name: j.name ?? name, agent: j.agent ?? kind };
+    return { ok: true, id: j.address ?? "", name: j.name ?? name, agent: j.agent ?? kind, where: j.where ?? where };
   },
 
   async close(id) {

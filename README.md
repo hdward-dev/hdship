@@ -278,10 +278,28 @@ hdshipd doctor             # backend 一行
 
 有意思的是两边各有胜负：`hc send` 会明确回报 `started: true/false`（"这个 prompt 被接受了吗"），而 `herdr` 的 `agent prompt --wait` 是原子的、没有"发出去了但没开始"的竞态。后端层把两者的差别关在里面。
 
+### hc 上的 space / tab 是怎么表达的
+
+hc 的 API 里没有 space/tab 原语（`hc schema` 搜不到 `space`/`tab`/`workspace` 任何字段），
+但桌面版的界面上确实有。它用的是 **labels**：桌面版给自己的 terminal 打两个 id 加一个给人看的路径
+
+```
+hc get t1 → labels: { "herdr.space": "sp73b3…", "herdr.tab": "tb50f5…", "where": "~ / 1" }
+```
+
+`where` 就是界面上显示的「**空间 / 标签**」。它是普通 label，可以自己设 —— 所以网关在 `open` 时也照这个约定打标：
+
+```
+where = "message-boxes / feishu-oc-aaa-5b98"
+```
+
+这样网关建出来的会话就落在桌面版的 `message-boxes` 空间里，和其它 terminal 一样可见、可点进去接管。
+`herdr.space` / `herdr.tab` 两个 id 由桌面版自己分配，我们不伪造。
+
 ### hc 上已知的降级
 
-- **没有 transcript 路径**。`herdr` 会告诉你 agent 的会话 jsonl 在哪，网关能直接从里面捞最后一条 `stopReason: "stop"` 的回答；`hc` 不暴露这个，所以结果收获退化为「结果文件 → 屏幕尾部（带质量门）」。degradation 在 `fallbackHarvest` 那节有描述。
-- **没有 workspace/tab**。`message-boxes` 在 hc 下就是「一组带 `hdship.*` 名字的 terminal」，语义一样，视图不同。
+- **没有 transcript 路径**。`herdr` 会告诉你 agent 的会话 jsonl 在哪，网关能直接从里面捞最后一条 `stopReason: "stop"` 的回答；`hc` 不暴露这个，所以结果收获退化为「结果文件 → 屏幕尾部（带质量门）」。
+- **卡住通知只到网关**。桌面弹窗那个插件依赖 herdr 的 `pane.agent_status_changed`，hc 下没有等价事件；所以在 hc 上「agent 卡住了」只能靠 `blockedTimeout` 发消息回告，没有系统通知。
 
 ## 消息落在哪：`message-boxes`
 
@@ -293,10 +311,10 @@ herdr（经典服务）workspace  message-boxes
   ├─ tab  p2p-a1b2c3 · 07e3        → pane wC:p2   agent feishu-p2p-a1b2c3-07e3
   └─ tab  telegram-12345 · a1b2    → pane wC:p3   agent telegram-12345-a1b2
 
-hc（herdr-core）terminals
-  ├─ t3   feishu-oc-aaa-5b98       pi
-  ├─ t4   feishu-p2p-a1b2c3-07e3   pi
-  └─ t5   telegram-12345-a1b2      pi
+hc（herdr-core）terminals                          where 标签
+  ├─ t3   feishu-oc-aaa-5b98       pi   message-boxes / feishu-oc-aaa-5b98
+  ├─ t4   feishu-p2p-a1b2c3-07e3   pi   message-boxes / feishu-p2p-a1b2c3-07e3
+  └─ t5   telegram-12345-a1b2      pi   message-boxes / telegram-12345-a1b2
 ```
 
 两种运行时都只接受一个**机器名**，后端层负责把它变成 pane 或 terminal。命名分两套，因为运行时对名字有限制（`[a-z0-9_-]`、小写、≤32 字符），而给人看的标签可以写中文：
