@@ -310,3 +310,21 @@ HDSHIP_BACKEND=herdr hdship status   # 临时切到另一个
 
 一个小细节：网关在 hc 上建的目标会带一个 `where="message-boxes / <会话名>"` 的 label，
 那是桌面版界面分组的依据。你手动 `hc run` 起的终端如果不带 `where`，在界面上会散着不在那个空间里。
+
+## 跨运行时：请求会记住自己属于哪个后端
+
+`hdship send` 会把**当时生效的后端**（`hc` 或 `herdr`）写进 `meta.json` 的 `backend`，
+`hdship status` 里那列 `WHERE` 就是它。这样做的原因很实际：A 和 B 可能不在同一个运行时里 ——
+A 在 herdr 的 pane，B 在 hc 的 terminal。
+
+`hdship done` 会用**记录里的后端**去回调 A，而不是你当前 shell 的后端：
+
+```
+$ HDSHIP_BACKEND=herdr hdship done REQ-…
+  (A lives on 'hc', this shell is on 'herdr' — notifying through 'hc')
+  filed REQ-… and notified a-side
+```
+
+所以跨运行时接力是安全的：结果文件照常落地，唤醒 A 也不会走错地方。
+如果你在 herdr 的 pane 里发一条给 hc 的任务，A 不会被误记成 herdr 的 pane id ——
+`HERDR_PANE_ID` 只在后端是 `herdr` 时才会被当作 A 的地址。

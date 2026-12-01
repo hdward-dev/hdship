@@ -21,7 +21,13 @@ DEFAULT_DEADLINE=30m
 #   herdr  the classic workspace server.
 BACKEND_BIN="${HDSHIP_BACKEND_BIN:-hdship-backend}"
 # hc has no pane ids, so HDSHIP_SELF wins when both are present.
-SELF_PANE="${HDSHIP_SELF:-${HERDR_PANE_ID:-}}"
+# A's own address. HERDR_PANE_ID only makes sense on the herdr runtime; if this
+# shell is driving hc, a herdr pane id is not a target there.
+SELF_ENV="${HDSHIP_SELF:-}"
+self_pane() {
+  if [ -n "$SELF_ENV" ]; then printf '%s' "$SELF_ENV"; return; fi
+  if [ "$(current_backend)" = "herdr" ]; then printf '%s' "${HERDR_PANE_ID:-}"; fi
+}
 
 C_OK=$'\033[32m'; C_WARN=$'\033[33m'; C_ERR=$'\033[31m'; C_DIM=$'\033[2m'; C_OFF=$'\033[0m'
 say()  { printf '%s\n' "$*"; }
@@ -126,6 +132,11 @@ jfield() {
         process.stdout.write(v==null?"":String(v));}catch{}})' "$1"
 }
 agent_status() { hb status "$1" 2>/dev/null | jfield status; }
+# The backend actually in effect (not what the env happens to say), so a request
+# can record where it lives.
+current_backend() { hb backend 2>/dev/null | jfield backend; }
+# Run one backend verb against a specific runtime, whatever this shell is set to.
+hb_on() { local be="$1"; shift; HDSHIP_BACKEND="$be" "$BACKEND_BIN" "$@"; }
 
 # herdr prints JSON on failure; pull out the human-readable part.
 herdr_reason() {
@@ -171,13 +182,14 @@ cmd_send() {
   fi
   [ -n "${body//[[:space:]]/}" ] || die "task is empty"
 
-  if [ -n "$SELF_PANE" ] && [ "$target" = "$SELF_PANE" ] && [ "${FORCE_SELF:-0}" != "1" ]; then
-    die "target is A's own pane ($SELF_PANE) — that is a self-wake loop. Set FORCE_SELF=1 to override."
+  local self_p; self_p="$(self_pane)"
+  if [ -n "$self_p" ] && [ "$target" = "$self_p" ] && [ "${FORCE_SELF:-0}" != "1" ]; then
+    die "target is A's own pane ($self_p) — that is a self-wake loop. Set FORCE_SELF=1 to override."
   fi
 
   local req; req="$(new_req_id)"
   local dir="$REQDIR/$req"
-  local self="${SELF_PANE:-<HERDR_PANE_ID unset>}"
+  local self="${self_p:-}"
   local self_bin; self_bin="$(command -v hdship || echo "$0")"
 
   local composed
@@ -209,14 +221,15 @@ EOF
 
   mkdir -p "$dir"
   printf '%s\n' "$body" >"$dir/task.md"
+  local be; be="$(current_backend)"
   node -e '
-    const fs=require("fs"), [file,req,title,aPane,target,ddl,created] = process.argv.slice(1);
+    const fs=require("fs"), [file,req,title,aPane,target,ddl,created,backend] = process.argv.slice(1);
     fs.writeFileSync(file, JSON.stringify({
-      req, title, a_pane: aPane, target,
+      req, title, backend, a_pane: aPane, target,
       created_at: Number(created), deadline_at: Number(created) + Number(ddl),
       status: "pending"
     }, null, 2) + "\n");
-  ' "$dir/meta.json" "$req" "${title:-$req}" "$self" "$target" "$(parse_dur "$deadline")" "$(now_epoch)"
+  ' "$dir/meta.json" "$req" "${title:-$req}" "$self" "$target" "$(parse_dur "$deadline")" "$(now_epoch)" "$be"
   audit "send $req -> $target (A=$self)"
 
   if [ "$no_prompt" = "1" ]; then
@@ -275,23 +288,29 @@ cmd_done() {
   audit "done $req (${size:-0}B)"
 
   if [ "$notify" = "1" ]; then
-    local a_pane; a_pane="$(jget "$dir/meta.json" a_pane)"
-    if [ -z "$a_pane" ] || [ "$a_pane" = "<HERDR_PANE_ID unset>" ]; then
+    local a_pane be; a_pane="$(jget "$dir/meta.json" a_pane)"; be="$(jget "$dir/meta.json" backend)"
+    if [ -z "$a_pane" ]; then
       warn "no A pane recorded; A must run 'hdship collect'"
     elif ! backend_ok; then
       warn "hdship-backend not found; A must collect manually"
     else
       # A must be parked (idle) for a new message to land as a turn. Poll the
       # backend's status instead of relying on a runtime-specific wait verb.
+      # The request remembers which runtime it was sent from; a peer running on
+      # the other one still has to reach A in A's own home.
+      local here; here="$(current_backend)"
+      if [ -n "$be" ] && [ "$be" != "$here" ]; then
+        dim "  (A lives on '$be', this shell is on '$here' — notifying through '$be')"
+      fi
       local waited=0
       while [ "$waited" -lt 600 ]; do
-        [ "$(agent_status "$a_pane")" = "idle" ] && break
+        [ "$(hb_on "${be:-$here}" status "$a_pane" 2>/dev/null | jfield status)" = "idle" ] && break
         sleep 2; waited=$((waited + 2))
       done
       [ "$waited" -ge 600 ] && warn "waited for $a_pane to reach idle, continuing anyway"
 
       local msg="$req done — $dir/result.md"
-      if [ "$(hb prompt "$a_pane" --text "$msg" --timeout 60000 2>/dev/null | jfield ok)" = "true" ]; then
+      if [ "$(hb_on "${be:-$here}" prompt "$a_pane" --text "$msg" --timeout 60000 2>/dev/null | jfield ok)" = "true" ]; then
         jset "$dir/meta.json" "notified_at=$(now_epoch)"
         audit "notify $req -> $a_pane ok"
         say "filed $req and notified $a_pane"
@@ -374,7 +393,7 @@ cmd_status() {
   [ -d "$REQDIR" ] || { dim "no requests yet"; return 0; }
 
   local now; now=$(now_epoch)
-  printf '%-24s %-10s %-9s %-8s %s\n' "REQ" "TARGET" "STATE" "AGE" "DEADLINE"
+  printf '%-24s %-10s %-7s %-9s %-8s %s\n' "REQ" "TARGET" "WHERE" "STATE" "AGE" "DEADLINE"
   local any=0
   for d in "$REQDIR"/*/; do
     [ -d "$d" ] || continue
@@ -394,7 +413,8 @@ cmd_status() {
       if [ "$left" -lt 0 ]; then ddl="${C_ERR}overdue $(( -left / 60 ))m${C_OFF}"
       else ddl="in $(human_age "$left")"; fi
     fi
-    printf '%-24s %-10s %-9s %-8s %s\n' "$req" "${target:--}" "${status:--}" "$(human_age "$age")" "$ddl"
+    local where; where="$(jget "$meta" backend 2>/dev/null)"
+    printf '%-24s %-10s %-7s %-9s %-8s %s\n' "$req" "${target:--}" "${where:--}" "${status:--}" "$(human_age "$age")" "$ddl"
     any=1
   done
   [ "$any" = "1" ] || dim "no active requests"
