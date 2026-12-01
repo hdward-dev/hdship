@@ -39,6 +39,8 @@ const CONF_DIR = process.env.HDSHIPD_CONFIG_DIR ?? path.join(HOME, ".config/hdsh
 const CONF_FILE = path.join(CONF_DIR, "config.json");
 const HERDR_BIN = process.env.HERDR_BIN_PATH ?? process.env.HERDR_BIN ?? "herdr";
 const SOCK = process.env.HERDR_SOCKET_PATH ?? path.join(HOME, ".config/herdr/herdr.sock");
+// The backend sees the selected runtime through this variable (see hdship-backend).
+if (process.env.HDSHIP_BACKEND === undefined) process.env.HDSHIP_BACKEND = "hc";
 
 const DIRS = {
   inbox: path.join(STATE, "inbox"),
@@ -54,6 +56,9 @@ const TOKEN_FILE = path.join(STATE, "token");
 const DEFAULT_CONFIG = {
   port: 9292,
   bind: "127.0.0.1",
+  // Which agent runtime to drive: "hc" (herdr-core — what the herdr desktop app
+  // uses) or "herdr" (the classic workspace server). Default: hc.
+  backend: "hc",
   // Empty means "loopback only, no token". Anything else must match
   // `authorization: Bearer <token>` or `x-hdshipd-token: <token>`.
   token: "",
@@ -299,12 +304,22 @@ function makeFiles() {
   };
 }
 
-// ─────────────────────────────── herdr helpers ───────────────────────────────
+// ─────────────────────────── agent runtime (backend) ───────────────────────────
+//
+// hdshipd never talks to a runtime directly. It asks hdship-backend, which knows
+// both vocabularies:
+//
+//   hc     herdr-core — what the herdr desktop app uses. Default.
+//   herdr  the classic workspace server.
+//
+// Pick with HDSHIP_BACKEND=hc|herdr.
 
-function herdr(args, { input, timeoutMs = 15000 } = {}) {
+const BACKEND_BIN = process.env.HDSHIP_BACKEND_BIN || "hdship-backend";
+
+function backendProc(args, { input, timeoutMs = 20000 } = {}) {
   return new Promise((resolve) => {
     let out = "", err = "";
-    const child = spawn(HERDR_BIN, args, { stdio: ["pipe", "pipe", "pipe"] });
+    const child = spawn(BACKEND_BIN, args, { stdio: ["pipe", "pipe", "pipe"] });
     const timer = setTimeout(() => {
       try { child.kill("SIGKILL"); } catch { /* already gone */ }
     }, timeoutMs);
@@ -312,31 +327,33 @@ function herdr(args, { input, timeoutMs = 15000 } = {}) {
     child.stderr.on("data", (d) => (err += d));
     child.on("error", (e) => { clearTimeout(timer); resolve({ code: -1, out, err: err + e.message }); });
     child.on("close", (code) => { clearTimeout(timer); resolve({ code, out, err }); });
-    if (input != null) {
-      child.stdin.end(input);
-    } else {
-      child.stdin.end();
-    }
+    if (input != null) child.stdin.end(input);
+    else child.stdin.end();
   });
 }
 
-/** Map of pane_id -> {agent, agent_status}. Empty map when herdr is unavailable. */
-async function listAgents() {
-  const r = await herdr(["agent", "list"]);
-  if (r.code !== 0) return new Map();
-  try {
-    const j = JSON.parse(r.out);
-    const m = new Map();
-    for (const a of j.result?.agents ?? []) {
-      m.set(a.pane_id, { agent: a.agent ?? "", status: a.agent_status ?? "unknown" });
-    }
-    return m;
-  } catch {
-    return new Map();
+/** Run one backend verb and return its JSON. Always an object with .ok. */
+async function bk(args, opts = {}) {
+  const r = await backendProc(args, opts);
+  const lines = String(r.out ?? "").split("\n").filter((l) => l.trim().startsWith("{"));
+  for (let i = lines.length - 1; i >= 0; i -= 1) {
+    try { return JSON.parse(lines[i]); } catch { /* keep looking */ }
   }
+  const msg = (r.err || r.out || (BACKEND_BIN + " " + (args[0] ?? "") + " failed")).trim();
+  return { ok: false, error: msg };
 }
 
-/** Pull the human-readable reason out of herdr's JSON error, else raw text. */
+/** Map of target id -> {agent, status, name}. Empty when the runtime is unavailable. */
+async function listAgents() {
+  const j = await bk(["list"], { timeoutMs: 15000 });
+  const m = new Map();
+  for (const t of j.targets ?? []) {
+    m.set(t.id, { agent: t.agent ?? "", status: t.status || "unknown", name: t.name ?? "" });
+  }
+  return m;
+}
+
+/** Pull the human-readable reason out of a backend error, else raw text. */
 function herdrReason(text) {
   const line = text.split("\n").find((l) => l.trim().startsWith("{"));
   if (!line) return text.trim();
@@ -659,21 +676,15 @@ async function notifyBlocked(cfg, q) {
 
 /** Current agent status for a pane, or "" when herdr cannot tell us. */
 async function agentStatus(pane) {
-  const r = await herdr(["agent", "get", pane], { timeoutMs: 8000 });
-  if (r.code !== 0) return "";
-  try {
-    const j = JSON.parse(r.out.split("\n").find((l) => l.trim().startsWith("{")) ?? "{}");
-    return String(j?.result?.agent?.agent_status ?? "");
-  } catch {
-    return "";
-  }
+  const j = await bk(["status", pane], { timeoutMs: 8000 });
+  return j.ok ? String(j.status ?? "") : "";
 }
 
 /** The visible tail of a pane, so the sender can see what is being asked. */
 async function blockedDialog(pane) {
-  const r = await herdr(["pane", "read", pane, "--source", "visible", "--lines", "30"], { timeoutMs: 8000 });
-  if (r.code !== 0) return "";
-  const lines = cleanLines(r.out).filter((l) => l.trim());
+  const j = await bk(["read", pane, "--lines", "30", "--screen"], { timeoutMs: 8000 });
+  if (!j.ok) return "";
+  const lines = cleanLines(j.text).filter((l) => l.trim());
   return lines.slice(-8).join("\n").slice(0, 700);
 }
 
@@ -744,9 +755,8 @@ const deferLoggedAt = new Map();
  * cannot forget it, refuse it, or be told "just answer, do nothing else".
  */
 async function lastAssistantText(pane, sinceMs = 0) {
-  const info = await herdrJson(["agent", "get", pane]).catch(() => ({}));
-  const session = info?.result?.agent?.agent_session;
-  const file = session?.kind === "path" ? String(session.value ?? "") : "";
+  const info = await bk(["info", pane]).catch(() => ({}));
+  const file = String(info?.session ?? "");
   if (!file) return "";
 
   let raw;
@@ -848,14 +858,12 @@ async function harvestText(row) {
   const fromStream = await candidate(streamed, "stream");
   if (fromStream) return fromStream;
 
-  const r = await herdr(
-    ["pane", "read", row.target, "--source", "recent-unwrapped", "--lines", "80"],
-    { timeoutMs: 8000 },
-  );
-  if (r.code !== 0) {
-    warn(`harvest ${row.id}: pane read failed — ${herdrReason(r.err || r.out)}`);
+  const j = await bk(["read", row.target, "--lines", "80"], { timeoutMs: 8000 });
+  if (!j.ok) {
+    warn(`harvest ${row.id}: pane read failed — ${j.error ?? "unknown"}`);
     return "";
   }
+  const raw = j.text;
 
   // A pane also contains startup banners, prompts and status bars. Only take
   // it if it reads like prose; a bad answer is worse than a delayed one.
@@ -947,66 +955,51 @@ function cleanLines(raw) {
 
 function startEventWatch(cfg, db) {
   if (!cfg.eventWatch) return;
-  let sock = null;
-  let refreshTimer = null;
-  let paneIds = [];
 
   const insert = db.prepare(
     "insert into events (at, pane_id, kind, status, payload) values (?,?,?,?,?)",
   );
 
-  async function connectOnce() {
-    const agents = await listAgents();
-    paneIds = [...agents.keys()];
-    if (paneIds.length === 0) {
-      setTimeout(connectOnce, 5000);
-      return;
-    }
-    sock = connect(SOCK);
+  let child = null;
+  let restartTimer = null;
+  let stopped = false;
+
+  const start = () => {
+    if (stopped) return;
+    // One child, one stream of `{type:"status", terminal, status}` lines. The
+    // backend turns whichever runtime it fronts into that shape.
+    child = spawn(BACKEND_BIN, ["events"], { stdio: ["ignore", "pipe", "pipe"] });
     let buf = "";
-    sock.setEncoding("utf8");
-    sock.on("connect", () => {
-      log(`events: connected to ${SOCK}, subscribing ${paneIds.length} pane(s)`);
-      const req = {
-        id: "hdshipd-sub",
-        method: "events.subscribe",
-        params: {
-          subscriptions: paneIds.map((p) => ({ type: "pane.agent_status_changed", pane_id: p })),
-        },
-      };
-      sock.write(JSON.stringify(req) + "\n");
-    });
-    sock.on("data", (chunk) => {
-      buf += chunk;
+    child.stdout.on("data", (d) => {
+      buf += d;
       let nl;
       while ((nl = buf.indexOf("\n")) >= 0) {
         const line = buf.slice(0, nl).trim();
         buf = buf.slice(nl + 1);
-        if (!line) continue;
-        let msg;
-        try { msg = JSON.parse(line); } catch { continue; }
-        if (msg.error) { warn(`events.subscribe: ${msg.error.message ?? JSON.stringify(msg.error)}`); continue; }
-        if (msg.result?.type === "subscription_started") { log("events: subscription_started"); continue; }
-        const paneId = msg.params?.pane_id ?? msg.data?.pane_id ?? msg.pane_id ?? null;
-        const status = msg.params?.agent_status ?? msg.data?.agent_status ?? null;
-        if (paneId && status) {
-          insert.run(MONO(), paneId, msg.type ?? msg.method ?? "pane.agent_status_changed", status, line);
-          log(`event ${paneId} → ${status}`);
-        }
+        if (!line.startsWith("{")) continue;
+        let j;
+        try { j = JSON.parse(line); } catch { continue; }
+        const pane = String(j.terminal ?? j.pane_id ?? "");
+        const status = String(j.status ?? "").toLowerCase();
+        if (!pane || !status) continue;
+        insert.run(MONO(), pane, "status", status, line);
+        log(`event ${pane} → ${status}`);
       }
     });
-    const reconnect = () => {
-      try { sock?.destroy(); } catch { /* ignore */ }
-      clearTimeout(refreshTimer);
-      setTimeout(connectOnce, 2000);
-    };
-    sock.on("error", (e) => warn(`events: socket error ${e.message}`));
-    sock.on("error", reconnect);
-    sock.on("close", reconnect);
-    refreshTimer = setTimeout(() => { try { sock.destroy(); } catch { /* triggers reconnect */ } }, 30_000);
-  }
+    child.stderr.on("data", () => { /* runtime noise stays out of our log */ });
+    child.on("error", () => { /* handled by close */ });
+    child.on("close", () => {
+      if (!stopped) restartTimer = setTimeout(start, 5000);
+    });
+    log(`events: following ${(cfg.backend ?? process.env.HDSHIP_BACKEND ?? "hc")} status changes`);
+  };
 
-  connectOnce();
+  start();
+  rootAbort.signal.addEventListener("abort", () => {
+    stopped = true;
+    clearTimeout(restartTimer);
+    try { child?.kill("SIGTERM"); } catch { /* already gone */ }
+  }, { once: true });
 }
 
 // ─────────────────────────────── core: ingest / dispatch / collect ───────────────────────────────
@@ -1164,12 +1157,16 @@ function makeGateway(cfg, db) {
     q.bumpAttempt.run(MONO(), row.id);
     let r;
     try {
-      r = await herdr(
-        ["agent", "prompt", target, prompt,
-          "--wait", "--until", "done", "--until", "blocked",
-          "--timeout", String(cfg.promptTimeoutMs)],
+      // The prompt is already on disk (DIRS.inbox/<id>.md); hand the backend a
+      // path instead of a multi-KB argv.
+      r = await bk(
+        ["prompt", target,
+          "--text-file", path.join(DIRS.inbox, `${row.id}.md`),
+          "--timeout", String(cfg.promptTimeoutMs),
+          "--until", "done,blocked"],
         { timeoutMs: cfg.promptTimeoutMs + 30_000 },
       );
+      if (r.ok === false) r = { ok: false, started: false, error: r.error ?? "prompt failed" };
     } finally {
       progress.stop();
     }
@@ -1190,61 +1187,64 @@ function makeGateway(cfg, db) {
       while (turnTexts.size > 200) turnTexts.delete(turnTexts.keys().next().value);
     }
 
-    if (r.code === 0) {
-      const m = /"agent_status"\s*:\s*"(\w+)"/.exec(r.out);
-      const status = m?.[1] ?? "idle";
-      if (status === "blocked") {
+    // The backend answers in one vocabulary regardless of runtime:
+    //   { ok, started, status, reason, elapsed }
+    const attempt = q.byId.get(row.id)?.attempts ?? 1;
+
+    if (r.ok && r.started) {
+      if (r.reason === "timeout") {
+        // A real wait expiry. The agent may still be working on something huge;
+        // interrupt once, then let the collector harvest what it ends with.
+        const kicked = await bk(["interrupt", target], { timeoutMs: 8000 });
+        log(`turn timeout on ${row.id} @ ${target} — interrupt ${kicked.ok ? "sent" : "failed"}; waiting for a harvestable answer`);
+        q.setAwaiting.run(MONO(), r.reason, row.id);
+        deferUntil.delete(row.id);
+        return;
+      }
+      if (r.status === "blocked") {
         q.setState.run("blocked", MONO(), "agent is waiting for a permission decision", row.id);
-        log(`blocked ${row.id} @ ${row.target} — needs a human (hdship blocked ${row.target})`);
+        log(`blocked ${row.id} @ ${target} — needs a human (hdship blocked ${target})`);
+        return;
+      }
+      q.setAwaiting.run(MONO(), null, row.id);
+      log(`turned ${row.id} @ ${target} (${r.status || "unknown"}, ${r.elapsed ?? elapsed}s) — waiting for result`);
+      return;
+    }
+
+    if (r.ok && r.started === false) {
+      // Not accepted: nothing is running. Re-prompt after a beat.
+      const why = r.reason || "not started";
+      if (attempt >= 5) {
+        q.setState.run("failed", MONO(), why, row.id);
+        warn(`failed ${row.id} @ ${target}: prompt never accepted after ${attempt} tries — ${why}`);
+        await notifyFailure(row, "agent 没有接受这条消息（可能刚重启或正忙），已重试 5 次。稍后再发或重跑。");
       } else {
-        q.setAwaiting.run(MONO(), null, row.id);
-        log(`turned ${row.id} @ ${row.target} (${status}, ${elapsed}s) — waiting for result`);
+        q.setState.run("queued", MONO(), why, row.id);
+        deferUntil.set(row.id, MONO() + 5000);
+        log(`prompt not accepted on ${row.id} @ ${target} (try ${attempt}/5, ${why}) — retrying`);
       }
       return;
     }
 
-    const reason = herdrReason(r.err || r.out);
-    const attempt = q.byId.get(row.id)?.attempts ?? 1;
-    if (/agent_blocked/.test(reason)) {
-      q.setState.run("blocked", MONO(), reason, row.id);
-      log(`blocked ${row.id} @ ${row.target} (${reason})`);
-    } else if (/agent_not_running|agent_not_found|pane_not_found/.test(reason)) {
-      // The pane lost its agent (we killed a hung one, or it crashed). Requeue:
-      // the next dispatch resolves the conversation and restarts the agent.
+    const reason = String(r.error ?? "prompt failed");
+    if (/agent_not_running|agent_not_found|pane_not_found|terminal.*not found/i.test(reason)) {
+      // The target lost its agent (we killed a hung one, or it crashed). Requeue:
+      // the next dispatch resolves the conversation and rebuilds it.
       if (attempt < 4) {
         q.setState.run("queued", MONO(), reason, row.id);
         deferUntil.set(row.id, MONO() + 5000);
-        log(`pane ${target} has no agent — will rebuild and retry ${row.id} (try ${attempt}/4)`);
+        log(`target ${target} has no agent — will rebuild and retry ${row.id} (try ${attempt}/4)`);
       } else {
         q.setState.run("failed", MONO(), reason, row.id);
         warn(`failed ${row.id} @ ${target}: ${reason}`);
         await notifyFailure(row, reason);
       }
-    } else if (/agent_prompt_stalled/.test(reason)) {
-      // The prompt was never accepted (the agent did not start working within
-      // 5s). Nothing is running, so re-prompt after a beat — do not harvest,
-      // and do not interrupt a pane that is probably fine.
-      if (attempt >= 5) {
-        q.setState.run("failed", MONO(), reason, row.id);
-        warn(`failed ${row.id} @ ${target}: prompt never accepted after ${attempt} tries — ${reason}`);
-        await notifyFailure(row, "agent 没有接受这条消息（可能刚重启或正忙），已重试 5 次。稍后再发或重跑。");
-      } else {
-        q.setState.run("queued", MONO(), reason, row.id);
-        deferUntil.set(row.id, MONO() + 5000);
-        log(`prompt stalled on ${row.id} @ ${target} (try ${attempt}/5) — retrying, nothing was running`);
-      }
-    } else if (/timeout/.test(reason)) {
-      // A real wait expiry. The agent may still be working on something huge;
-      // interrupt once, then let the collector harvest what it ends with.
-      const kicked = await herdr(["pane", "send-keys", target, "esc"], { timeoutMs: 5000 });
-      log(`turn timeout on ${row.id} @ ${target} — esc ${kicked.code === 0 ? "sent" : "failed"}; waiting for a harvestable answer`);
-      q.setState.run("awaiting", MONO(), reason, row.id);
-      deferUntil.delete(row.id);
-    } else {
-      q.setState.run("failed", MONO(), reason, row.id);
-      warn(`failed ${row.id} @ ${row.target} — ${reason}`);
-      await notifyFailure(row, reason);
+      return;
     }
+
+    q.setState.run("failed", MONO(), reason, row.id);
+    warn(`failed ${row.id} @ ${target} — ${reason}`);
+    await notifyFailure(row, reason);
   }
 
   function kick() {
@@ -1474,6 +1474,8 @@ function startHttp(cfg, gw) {
 
 async function run() {
   const cfg = loadConfig();
+  // The backend child process reads this; set it before anything calls out.
+  process.env.HDSHIP_BACKEND = String(cfg.backend ?? "hc");
   syncTokenFile(cfg);
   const db = openDb();
   db.exec("update messages set state='queued' where state='inflight'"); // crashed mid-turn
@@ -1499,7 +1501,7 @@ async function run() {
       || (cfg.defaultTarget ?? "").trim();
     if (!routed) warn(`[${ch.id}] no route — its messages will be rejected; run: hdshipd box ensure ${ch.id} --write`);
   }
-  log(`hdshipd up (state=${STATE}, herdr=${HERDR_BIN}, channels=${channels.size})`);
+  log(`hdshipd up (state=${STATE}, backend=${process.env.HDSHIP_BACKEND}, channels=${channels.size})`);
 
   const shutdown = (sig) => {
     log(`${sig} — shutting down`);
@@ -1519,8 +1521,9 @@ async function doctor() {
   const agents = await listAgents();
   const ok = (b) => (b ? "ok  " : "FAIL");
   log(`node      ${process.version}`);
-  log(`herdr     ${HERDR_BIN}  ${(await herdr(["--version"])).out.trim()}`);
-  log(`socket    ${SOCK}  ${ok(fs.existsSync(SOCK))}`);
+  const bj = await bk(["backend"]);
+  log(`backend   ${bj.backend ?? "?"}  (${BACKEND_BIN})`);
+  if ((bj.backend ?? "") === "herdr") log(`socket    ${SOCK}  ${ok(fs.existsSync(SOCK))}`);
   log(`state     ${STATE}  ${ok(fs.existsSync(STATE))}`);
   const db = openDb(); // creates the file on first run
   log(`db        ${DIRS.db}  ${ok(fs.existsSync(DIRS.db))}`);
@@ -1632,12 +1635,12 @@ async function progressPreview(pane, chars = 6000) {
     warn("usage: hdshipd progress-preview <pane-id> [--chars N]");
     process.exit(1);
   }
-  const r = await herdr(["pane", "read", pane, "--source", "recent-unwrapped", "--lines", "120"], { timeoutMs: 10_000 });
-  if (r.code !== 0) {
-    warn(`pane read failed: ${herdrReason(r.err || r.out)}`);
+  const j = await bk(["read", pane, "--lines", "120"], { timeoutMs: 10_000 });
+  if (!j.ok) {
+    warn(`pane read failed: ${j.error ?? "unknown"}`);
     process.exit(1);
   }
-  const text = tailText(r.out, Number(chars) || 6000);
+  const text = tailText(j.text, Number(chars) || 6000);
   log(`--- what an adapter's onProgress would receive (${text.length} chars) ---`);
   process.stdout.write(text + "\n");
 }
@@ -1681,94 +1684,60 @@ async function progressWatch(pane, seconds = 20) {
 
 const BOX_LABEL = "message-boxes";
 
-async function herdrJson(args, opts) {
-  const r = await herdr(args, opts);
-  if (r.code !== 0) throw new Error(herdrReason(r.err || r.out));
-  const line = r.out.split("\n").find((l) => l.trim().startsWith("{"));
-  return line ? JSON.parse(line) : {};
+/** Live targets, keyed by name, so a conversation can find its terminal again. */
+async function boxTargets() {
+  const j = await bk(["list"], { timeoutMs: 15000 });
+  return j.targets ?? [];
 }
 
-async function boxState() {
-  const ws = (await herdrJson(["workspace", "list"]))?.result?.workspaces?.find((w) => w.label === BOX_LABEL) ?? null;
-  if (!ws) return { ws: null, tabs: [], agents: [], panes: [] };
-  const inWs = (x) => x.workspace_id === ws.workspace_id;
-  const tabs = ((await herdrJson(["tab", "list"]))?.result?.tabs ?? []).filter(inWs);
-  const agents = ((await herdrJson(["agent", "list"]))?.result?.agents ?? []).filter(inWs);
-  // `tab get` and `workspace get` both omit panes; pane.list is the only source.
-  const panes = ((await herdrJson(["pane", "list"]))?.result?.panes ?? []).filter(inWs);
-  return { ws, tabs, agents, panes };
-}
-
-function channelPane({ agents, tabs }, channel) {
+function channelPane(targets, channel) {
   const want = String(channel).toLowerCase();
-  const byAgent = agents.find((a) => String(a.name ?? "").toLowerCase() === want);
-  if (byAgent) return { pane: byAgent.pane_id, how: `agent "${byAgent.name}"` };
-  const tab = tabs.find((t) => String(t.label ?? "").toLowerCase() === want);
-  if (!tab) return null;
-  const inTab = agents.find((a) => a.tab_id === tab.tab_id);
-  return inTab ? { pane: inTab.pane_id, how: `tab "${tab.label}"` } : { pane: null, how: `tab "${tab.label}" (no agent)` };
+  const hit = targets.find((t) => String(t.name ?? "").toLowerCase() === want);
+  return hit ? { pane: hit.id, how: `agent "${hit.name}"` } : null;
 }
 
 async function boxList() {
-  const state = await boxState();
-  if (!state.ws) {
-    log(`no "${BOX_LABEL}" workspace yet — run: hdshipd box ensure <channel>`);
-    return;
+  const targets = await boxTargets();
+  const j = await bk(["backend"]);
+  log(`backend: ${j.backend ?? "?"} — ${targets.length} target(s)`);
+  for (const t of targets) {
+    log(`  ${String(t.id).padEnd(10)} ${String(t.agent).padEnd(8)} ${String(t.status).padEnd(8)} ${t.name || "-"}`);
   }
-  log(`workspace ${state.ws.workspace_id} (${state.ws.label}) — ${state.tabs.length} tab(s), ${state.agents.length} agent(s), ${state.panes.length} pane(s)`);
-  for (const t of state.tabs) {
-    const a = state.agents.find((x) => x.tab_id === t.tab_id);
-    const p = state.panes.find((x) => x.tab_id === t.tab_id);
-    log(`  ${t.tab_id.padEnd(8)} ${String(t.label).padEnd(14)} → ${p ? `${p.pane_id} ${a ? `${a.agent} ${a.agent_status}` : "(no agent)"}` : "(no pane)"}`);
+
+  const db = openDb();
+  const convs = db.prepare("select * from conversations order by last_used_at desc").all();
+  db.close();
+  log(convs.length === 0 ? "per-conversation panes: none" : `per-conversation panes: ${convs.length}`);
+  for (const c of convs) {
+    const mins = Math.round((Date.now() - Number(c.last_used_at)) / 60000);
+    const alive = targets.some((t) => t.id === c.pane);
+    log(`  ${String(c.label).padEnd(26)} ${c.pane.padEnd(10)} ${c.channel}/${String(c.thread).slice(0, 26)} (idle ${mins}m)${alive ? "" : " [gone]"}`);
   }
+
+  const cfg = loadConfig();
+  const pc = cfg.perConversation ?? {};
+  const free = freeMemoryMb();
+  log(`capacity: ${convs.length}/${Number(pc.maxTotal) || 24} total, ` +
+    `${Number(pc.maxPerChannel) || 12}/channel, ` +
+    `${free === null ? "?" : `${free}MB`} free (floor ${Number(pc.minFreeMb) || 0}MB), ~220MB per pane`);
 }
 
 /**
- * Resolve (and if needed create) the pane that owns a channel.
- * Returns { pane, created, started }. Never prints — callers decide how loud
- * to be, because this also runs on the dispatch path.
+ * Resolve (and if needed create) the terminal that owns a channel or conversation.
+ * The runtime's own layout is irrelevant here — hc has terminals and names,
+ * herdr has panes inside a workspace; the backend hides the difference.
  */
-async function ensureBoxPane(channel, kind = "pi", { focus = false, tabLabel = "" } = {}) {
-  const name = String(channel ?? "").trim();
-  if (!name) throw new Error("channel name is required");
-  const tabName = String(tabLabel || name).trim();
+async function ensureBoxPane(name, kind = "pi", { tabLabel = "" } = {}) {
+  const wanted = String(name ?? "").trim();
+  if (!wanted) throw new Error("a target name is required");
 
-  let state = await boxState();
-  if (!state.ws) {
-    await herdrJson(["workspace", "create", "--label", BOX_LABEL, ...(focus ? ["--focus"] : ["--no-focus"])]);
-    state = await boxState();
-  }
+  const targets = await boxTargets();
+  const hit = channelPane(targets, wanted);
+  if (hit?.pane) return { pane: hit.pane, created: false, started: false };
 
-  const hit = channelPane(state, name);
-  if (hit?.pane) {
-    const agent = state.agents.find((a) => a.pane_id === hit.pane);
-    // The pane survived but its agent did not (crashed, exited, or was never
-    // started). Restart it in place instead of leaking an empty shell.
-    if (!agent?.agent) {
-      await herdrJson(["agent", "start", name, "--kind", kind, "--pane", hit.pane, "--timeout", "60000"], { timeoutMs: 90_000 });
-      return { pane: hit.pane, created: false, started: true };
-    }
-    return { pane: hit.pane, created: false, started: false };
-  }
-
-  // Reuse the workspace's lone empty root tab, otherwise add one.
-  const rootTab = state.tabs.length === 1 && !state.agents.some((a) => a.tab_id === state.tabs[0].tab_id)
-    ? state.tabs[0]
-    : null;
-
-  let tabId = rootTab?.tab_id ?? "";
-  let paneId = rootTab ? (state.panes.find((p) => p.tab_id === rootTab.tab_id)?.pane_id ?? "") : "";
-
-  if (!tabId || !paneId) {
-    const r = await herdrJson(["tab", "create", "--workspace", state.ws.workspace_id, "--label", tabName, "--cwd", HOME]);
-    tabId = r.result?.tab?.tab_id ?? "";
-    paneId = r.result?.root_pane?.pane_id ?? r.result?.pane?.pane_id ?? "";
-  }
-  if (!tabId || !paneId) throw new Error(`could not resolve a pane for "${name}"`);
-
-  await herdrJson(["tab", "rename", tabId, tabName]).catch(() => undefined);
-  await herdrJson(["agent", "start", name, "--kind", kind, "--pane", paneId, "--timeout", "60000"], { timeoutMs: 90_000 });
-  return { pane: paneId, created: true, started: true };
+  const r = await bk(["open", "--name", wanted, "--cwd", HOME, "--kind", kind], { timeoutMs: 120_000 });
+  if (!r.ok || !r.id) throw new Error(r.error || `could not open a terminal for "${wanted}"`);
+  return { pane: r.id, created: true, started: true };
 }
 
 async function boxEnsure(channel, { kind = "pi", write = false, focus = false, perThread = false } = {}) {
@@ -1918,16 +1887,14 @@ async function sweepConversations(cfg, q) {
   if (rows.length === 0) return 0;
 
   const agents = await listAgents();
-  const panes = new Map(((await herdrJson(["pane", "list"]))?.result?.panes ?? []).map((p) => [p.pane_id, p]));
   let closed = 0;
 
   for (const c of rows) {
     if (MONO() - Number(c.last_used_at) <= idleMs) continue;
     const a = agents.get(c.pane);
     // Never pull the rug out of a running turn.
-    if (a && !["idle", "done", "unknown"].includes(String(a.agent_status))) continue;
-    const p = panes.get(c.pane);
-    if (p?.tab_id) await herdrJson(["tab", "close", p.tab_id]).catch(() => undefined);
+    if (a && !["idle", "done", "unknown"].includes(String(a.status))) continue;
+    if (a) await bk(["close", c.pane], { timeoutMs: 30000 }).catch(() => undefined);
     q.convDelete.run(c.channel, c.thread);
     log(`closed idle conversation pane ${c.pane} (${c.label})`);
     closed += 1;
@@ -2015,9 +1982,9 @@ async function boxClose(target) {
     warn(`no conversation pane matches "${target}" (see: hdshipd box list)`);
     process.exit(1);
   }
-  const panes = (await herdrJson(["pane", "list"]))?.result?.panes ?? [];
-  const p = panes.find((x) => x.pane_id === row.pane);
-  if (p?.tab_id) await herdrJson(["tab", "close", p.tab_id]).catch(() => undefined);
+  const panes = await boxTargets();
+  const p = panes.find((x) => x.id === row.pane);
+  if (p) await bk(["close", row.pane], { timeoutMs: 30000 }).catch(() => undefined);
   db.prepare("delete from conversations where channel=? and thread=?").run(row.channel, row.thread);
   db.close();
   log(`closed ${row.label} (${row.pane}) for ${row.channel}/${row.thread}`);
@@ -2091,31 +2058,32 @@ function summarizeConfig(cfg) {
 
 /** Size of a pane's agent transcript — the only honest "is it producing" signal. */
 async function agentSessionStats(pane) {
-  const info = await herdrJson(["agent", "get", pane]).catch(() => ({}));
-  const file = info?.result?.agent?.agent_session?.value ?? "";
-  if (!file) return { file: "", size: 0, kind: "" };
+  const info = await bk(["info", pane]).catch(() => ({}));
+  const file = String(info?.session ?? "");
+  const kind = String(info?.agent ?? "");
+  if (!file) return { file: "", size: 0, kind };
   try {
-    return { file, size: fs.statSync(file).size, kind: info?.result?.agent?.agent ?? "" };
+    return { file, size: fs.statSync(file).size, kind };
   } catch {
-    return { file, size: 0, kind: info?.result?.agent?.agent ?? "" };
+    return { file, size: 0, kind };
   }
 }
 
 /** SIGTERM the agent process inside a pane (not the shell, not a random child). */
 async function killAgentInPane(pane, kind) {
-  const info = await herdrJson(["pane", "process-info", "--pane", pane]).catch(() => ({}));
-  const procs = info?.result?.process_info?.foreground_processes ?? [];
-  const cand = procs[0];
-  if (!cand?.pid) return false;
-  if (kind && cand.name && cand.name !== kind && !String(cand.name).includes(kind)) {
-    warn(`refusing to kill ${cand.name} in ${pane}: expected ${kind}`);
+  const info = await bk(["info", pane]).catch(() => ({}));
+  const pid = Number(info?.pid ?? 0);
+  const name = String(info?.agent ?? "");
+  if (!pid) return false;
+  if (kind && name && name !== kind && !name.includes(kind)) {
+    warn(`refusing to kill ${name} in ${pane}: expected ${kind}`);
     return false;
   }
   try {
-    process.kill(cand.pid, "SIGTERM");
+    process.kill(pid, "SIGTERM");
     return true;
   } catch (e) {
-    warn(`kill ${pane} (pid ${cand.pid}) failed: ${e.message}`);
+    warn(`kill ${pane} (pid ${pid}) failed: ${e.message}`);
     return false;
   }
 }
@@ -2156,7 +2124,7 @@ async function watchStuckPanes(cfg, { dryRun = false } = {}) {
 
     if (!rec.escAt) {
       if (dryRun) continue;
-      const r = await herdr(["pane", "send-keys", pane, "esc"], { timeoutMs: 5000 });
+      const r = await bk(["interrupt", pane], { timeoutMs: 8000 });
       rec.escAt = MONO();
       warn(`stuck pane ${pane}: no session growth for ${Math.round(stuckFor / 60000)}m — esc ${r.code === 0 ? "sent" : "failed"}`);
       continue;
@@ -2192,8 +2160,8 @@ async function stuckCheck() {
   for (const p of working) {
     const now = await agentSessionStats(p);
     const grew = now.size - (before.get(p) ?? 0);
-    const info = await herdrJson(["pane", "process-info", "--pane", p]).catch(() => ({}));
-    const cand = (info?.result?.process_info?.foreground_processes ?? [])[0] ?? {};
+    const info = await bk(["info", p]).catch(() => ({}));
+    const cand = { pid: info?.pid ?? 0, name: info?.agent ?? "" };
     const wouldRefuse = cand.name && now.kind && cand.name !== now.kind && !String(cand.name).includes(now.kind);
     log(`  ${p}  session ${now.size}B (+${grew} in 3s)  ${grew > 0 ? "producing" : "silent"}  ` +
       `watched=${paneWatch.has(p)}  kill-target=${cand.pid ?? "?"}:${cand.name ?? "?"}${wouldRefuse ? " (WOULD REFUSE: kind mismatch)" : ""}`);

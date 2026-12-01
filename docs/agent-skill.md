@@ -289,3 +289,21 @@ Failure handling is now split three ways, which matters for diagnosis:
 Harvesting also refuses stale material: an assistant record older than
 `prompted_at` is the *previous* turn's answer and is rejected, and text that is
 only timers/status lines (`Elapsed 17m 0s`) never reaches the sender.
+
+## 后端：hc 还是 herdr
+
+目标名字的形态取决于运行时，你不需要记：
+
+- `hc`（herdr-core，**桌面版默认**）：目标是 terminal 地址（`t7`）或它的名字（`b-side`）
+- `herdr`（经典服务）：目标是 pane id（`w9:pF`）或 agent 名
+
+`hdship` 自己判断当前用哪个，你只管传目标。想知道是哪个：
+
+```sh
+hdship-backend backend          # {"ok":true,"backend":"hc"}
+HDSHIP_BACKEND=herdr hdship status   # 临时切到另一个
+```
+
+一处差异值得记住：`hc` 上 `hdship inspect` 不会显示 session 路径（它不暴露 transcript），
+所以「结果不是不够、而是你看不懂」时，只能靠 `inspect` 里的输出尾部判断；
+`herdr` 上则会直接给出会话 jsonl 的位置。

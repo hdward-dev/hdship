@@ -42,8 +42,9 @@ install_file() { # src dst [mode]
 say "hdship installer"
 say ""
 say "binaries:"
-install_file "$HERE/bin/hdship"  "$HOME/.local/bin/hdship"  755
-install_file "$HERE/bin/hdshipd" "$HOME/.local/bin/hdshipd" 755
+install_file "$HERE/bin/hdship"         "$HOME/.local/bin/hdship"         755
+install_file "$HERE/bin/hdshipd"        "$HOME/.local/bin/hdshipd"        755
+install_file "$HERE/bin/hdship-backend" "$HOME/.local/bin/hdship-backend" 755
 
 say ""
 say "built-in channel adapters:"

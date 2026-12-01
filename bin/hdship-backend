@@ -1,0 +1,464 @@
+#!/usr/bin/env -S node --disable-warning=ExperimentalWarning
+/**
+ * hdship-backend — one place that knows how to talk to a herdr-family runtime.
+ *
+ * There are two, and they are different programs with different vocabularies:
+ *
+ *   hc    herdr-core (what the herdr desktop app uses). Default.
+ *         terminals, labels, parent/child, `send`/`wait`/`read`/`interrupt`.
+ *   herdr the classic workspace server.
+ *         workspaces, tabs, panes, agents, `agent prompt --wait`.
+ *
+ * Everything above this file (hdshipd, hdship) talks in one vocabulary:
+ *
+ *   list                            -> targets with an agent status
+ *   info <id>                       -> status, pid, session transcript path
+ *   read <id> [--lines N] [--screen]-> what is on that terminal right now
+ *   prompt <id> --text-file F ...   -> hand it a task and wait for the turn
+ *   interrupt <id>                  -> ask it to stop
+ *   keys <id> ...                   -> raw keystrokes (approval dialogs)
+ *   open --name N ...               -> create the terminal that hosts an agent
+ *   close <id>                      -> remove it
+ *   events                          -> status changes as JSON lines
+ *
+ * Pick with HDSHIP_BACKEND=hc|herdr (default hc).
+ */
+import { spawn } from "node:child_process";
+import { readFileSync } from "node:fs";
+import { connect } from "node:net";
+import path from "node:path";
+import os from "node:os";
+
+const HOME = os.homedir();
+const BACKEND = (process.env.HDSHIP_BACKEND || "hc").toLowerCase();
+const HC_BIN = process.env.HDSHIP_HC_BIN || "hc";
+const HERDR_BIN = process.env.HERDR_BIN_PATH || process.env.HERDR_BIN || "herdr";
+const HERDR_SOCK = process.env.HERDR_SOCKET_PATH || path.join(HOME, ".config/herdr/herdr.sock");
+const HERDR_BOX = process.env.HDSHIP_BOX_LABEL || "message-boxes";
+
+const out = (o) => process.stdout.write(JSON.stringify(o) + "\n");
+const die = (msg, extra = {}) => {
+  out({ ok: false, error: String(msg), ...extra });
+  process.exit(1);
+};
+
+// ── process helper ───────────────────────────────────────────────────────────
+
+function run(bin, args, { timeoutMs = 20000, input } = {}) {
+  return new Promise((resolve) => {
+    let stdout = "";
+    let stderr = "";
+    let child;
+    try {
+      child = spawn(bin, args, { stdio: ["pipe", "pipe", "pipe"] });
+    } catch (e) {
+      return resolve({ code: -1, stdout, stderr: e.message });
+    }
+    const timer = setTimeout(() => {
+      try { child.kill("SIGKILL"); } catch { /* gone */ }
+    }, Math.max(1000, timeoutMs));
+    child.stdout.on("data", (d) => (stdout += d));
+    child.stderr.on("data", (d) => (stderr += d));
+    child.on("error", (e) => { clearTimeout(timer); resolve({ code: -1, stdout, stderr: stderr + e.message }); });
+    child.on("close", (code) => { clearTimeout(timer); resolve({ code, stdout, stderr }); });
+    if (input !== undefined) child.stdin.end(input);
+    else child.stdin.end();
+  });
+}
+
+/** Last JSON line of a command's output (both backends emit a single object). */
+function jsonOf(text) {
+  const lines = String(text ?? "").split("\n").filter((l) => l.trim());
+  for (let i = lines.length - 1; i >= 0; i -= 1) {
+    const t = lines[i].trim();
+    if (!t.startsWith("{") && !t.startsWith("[")) continue;
+    try { return JSON.parse(t); } catch { /* keep looking */ }
+  }
+  return null;
+}
+
+/** Normalise whatever an agent runtime calls "state" into our vocabulary. */
+function normaliseStatus(raw) {
+  const s = String(raw ?? "").toLowerCase();
+  if (["blocked", "needs_attention", "waiting_for_input"].includes(s)) return "blocked";
+  if (["done", "finished", "exited", "complete", "completed"].includes(s)) return "done";
+  if (["working", "busy", "running"].includes(s)) return "working";
+  if (["idle", "ready", "live"].includes(s)) return "idle";
+  if (s === "") return "";
+  return s;
+}
+
+// ── hc (herdr-core) ──────────────────────────────────────────────────────────
+
+const hc = {
+  name: "hc",
+
+  async list() {
+    const r = await run(HC_BIN, ["ls", "--all", "--json"]);
+    if (r.code !== 0) return { ok: false, error: r.stderr.trim() || "hc ls failed" };
+    const j = jsonOf(r.stdout) ?? {};
+    const targets = (j.terminals ?? []).map((t) => ({
+      id: t.address,
+      name: t.name ?? "",
+      agent: t.agent ?? "",
+      status: normaliseStatus(t.status ?? t.state),
+      rawStatus: t.status ?? t.state ?? "",
+      cwd: t.cwd ?? "",
+      labels: t.labels ?? {},
+      pid: t.foreground?.pid ?? t.pid ?? 0,
+      turn: t.turn ?? 0,
+    }));
+    return { ok: true, backend: "hc", targets };
+  },
+
+  async info(id) {
+    const g = await run(HC_BIN, ["get", id, "--json"]);
+    if (g.code !== 0) return { ok: false, error: g.stderr.trim() || "hc get failed" };
+    const t = jsonOf(g.stdout) ?? {};
+    // `get` carries pid/labels; `ls` carries status. One extra call is cheap and
+    // keeps this honest instead of inventing a status.
+    const l = await hc.list();
+    const listed = l.ok ? l.targets.find((x) => x.id === id) : null;
+    return {
+      ok: true,
+      id,
+      name: t.name ?? listed?.name ?? "",
+      agent: t.agent ?? listed?.agent ?? "",
+      status: listed?.status ?? normaliseStatus(t.status ?? t.state),
+      cwd: t.cwd ?? "",
+      labels: t.labels ?? {},
+      pid: t.foreground?.pid ?? t.pid ?? 0,
+      session: "", // hc does not publish a transcript path
+      turn: t.turn ?? listed?.turn ?? 0,
+    };
+  },
+
+  async read(id, { lines = 80, screen = false } = {}) {
+    const args = ["read", id, "--json"];
+    // --lines 0 means "screen only", which is what an approval dialog wants.
+    args.push("--lines", String(screen ? 0 : lines));
+    const r = await run(HC_BIN, args);
+    if (r.code !== 0) return { ok: false, error: r.stderr.trim() || "hc read failed" };
+    const j = jsonOf(r.stdout);
+    if (j && typeof j === "object") return { ok: true, text: String(j.text ?? ""), why: j.why ?? null };
+    return { ok: true, text: r.stdout, why: null };
+  },
+
+  /**
+   * hc separates the two halves herdr fuses: `send` reports whether the agent
+   * actually started working on it, `wait` reports the turn's outcome. Keeping
+   * them separate lets us tell "rejected" from "still running".
+   */
+  async prompt(id, text, { timeoutMs = 600000, until = ["done", "blocked"] } = {}) {
+    const sent = await run(HC_BIN, ["send", id, "--json", text]);
+    if (sent.code !== 0) return { ok: false, started: false, error: sent.stderr.trim() || "hc send failed" };
+    const sj = jsonOf(sent.stdout) ?? {};
+    if (sj.started === false) {
+      return { ok: true, started: false, status: normaliseStatus(sj.status), reason: "not-started" };
+    }
+
+    const t0 = Date.now();
+    const waited = await run(HC_BIN, ["wait", id, "--json"], { timeoutMs });
+    const elapsed = ((Date.now() - t0) / 1000).toFixed(1);
+    if (waited.code !== 0 && !waited.stdout.trim()) {
+      const timedOut = /killed|timed? ?out/i.test(waited.stderr) || elapsed * 1000 >= timeoutMs - 500;
+      return { ok: true, started: true, status: "", reason: timedOut ? "timeout" : "wait-failed", elapsed };
+    }
+    const wj = jsonOf(waited.stdout) ?? {};
+    const status = normaliseStatus(wj.status ?? wj.reason);
+    return {
+      ok: until.includes(status) || status === "" ? true : true,
+      started: true,
+      status,
+      reason: wj.reason ?? "",
+      turn: wj.turn ?? null,
+      ended: wj.ended ?? null,
+      elapsed,
+    };
+  },
+
+  async interrupt(id) {
+    const r = await run(HC_BIN, ["interrupt", id, "--json"]);
+    return { ok: r.code === 0, how: (jsonOf(r.stdout) ?? {}).reason ?? (r.stderr.trim() || "interrupt") };
+  },
+
+  async keys(id, keys) {
+    const r = await run(HC_BIN, ["keys", id, ...keys, "--json"]);
+    return { ok: r.code === 0, error: r.stderr.trim() };
+  },
+
+  async open({ name, cwd = HOME, kind = "pi", labels = {} }) {
+    const args = ["run", "--bg", "--json", "--name", name, "--cwd", cwd];
+    for (const [k, v] of Object.entries(labels)) args.push("--label", `${k}=${v}`);
+    args.push(kind);
+    const r = await run(HC_BIN, args, { timeoutMs: 60000 });
+    if (r.code !== 0) return { ok: false, error: r.stderr.trim() || "hc run failed" };
+    const j = jsonOf(r.stdout) ?? {};
+    return { ok: true, id: j.address ?? "", name: j.name ?? name, agent: j.agent ?? kind };
+  },
+
+  async close(id) {
+    // A live terminal has to be killed before it can be removed.
+    await run(HC_BIN, ["kill", id], { timeoutMs: 15000 });
+    const r = await run(HC_BIN, ["rm", id], { timeoutMs: 15000 });
+    return { ok: r.code === 0 };
+  },
+
+  events({ terminal = "", once = false } = {}) {
+    const args = ["events", "--json"];
+    if (terminal) args.push("--terminal", terminal);
+    return spawn(HC_BIN, args, { stdio: ["ignore", "pipe", "pipe"] });
+  },
+};
+
+// ── herdr (classic workspace server) ─────────────────────────────────────────
+
+async function herdrJson(args, opts) {
+  const r = await run(HERDR_BIN, args, opts);
+  if (r.code !== 0) return { ok: false, error: (r.stderr || r.stdout).trim() };
+  const j = jsonOf(r.stdout);
+  return { ok: true, result: j?.result ?? j };
+}
+
+const herdr = {
+  name: "herdr",
+
+  async list() {
+    const r = await herdrJson(["agent", "list"]);
+    if (!r.ok) return { ok: false, error: r.error };
+    const targets = (r.result?.agents ?? []).map((a) => ({
+      id: a.pane_id,
+      name: a.name ?? "",
+      agent: a.agent ?? "",
+      status: normaliseStatus(a.agent_status),
+      rawStatus: a.agent_status ?? "",
+      cwd: a.cwd ?? "",
+      labels: { "hdship.tab": a.tab_id ?? "", "hdship.workspace": a.workspace_id ?? "" },
+      pid: 0,
+      turn: a.completion_seq ?? 0,
+    }));
+    return { ok: true, backend: "herdr", targets };
+  },
+
+  async info(id) {
+    const r = await herdrJson(["agent", "get", id]);
+    if (!r.ok) return { ok: false, error: r.error };
+    const a = r.result?.agent ?? r.result ?? {};
+    const p = await herdrJson(["pane", "process-info", "--pane", id]).catch(() => ({ ok: false }));
+    const fg = p.ok ? (p.result?.process_info?.foreground_processes ?? [])[0] : null;
+    return {
+      ok: true,
+      id,
+      name: a.name ?? "",
+      agent: a.agent ?? "",
+      status: normaliseStatus(a.agent_status),
+      cwd: a.cwd ?? "",
+      labels: { "hdship.tab": a.tab_id ?? "", "hdship.workspace": a.workspace_id ?? "" },
+      pid: fg?.pid ?? 0,
+      session: a.agent_session?.kind === "path" ? String(a.agent_session.value ?? "") : "",
+      turn: a.completion_seq ?? 0,
+    };
+  },
+
+  async read(id, { lines = 80, screen = false } = {}) {
+    const src = screen ? "visible" : "recent-unwrapped";
+    const r = await run(HERDR_BIN, ["pane", "read", id, "--source", src, "--lines", String(lines)]);
+    return r.code === 0 ? { ok: true, text: r.stdout, why: null } : { ok: false, error: r.stderr.trim() };
+  },
+
+  async prompt(id, text, { timeoutMs = 600000, until = ["done", "blocked"] } = {}) {
+    const args = ["agent", "prompt", id, text, "--wait"];
+    for (const u of until) args.push("--until", u);
+    args.push("--timeout", String(timeoutMs));
+    const t0 = Date.now();
+    const r = await run(HERDR_BIN, args, { timeoutMs: timeoutMs + 30000 });
+    const elapsed = ((Date.now() - t0) / 1000).toFixed(1);
+    if (r.code === 0) {
+      const m = /"agent_status"\s*:\s*"(\w+)"/.exec(r.stdout);
+      return { ok: true, started: true, status: normaliseStatus(m?.[1] ?? ""), elapsed };
+    }
+    const err = `${r.stderr}${r.stdout}`.trim();
+    if (/agent_prompt_stalled/.test(err)) return { ok: true, started: false, status: "", reason: "agent_prompt_stalled", elapsed };
+    if (/timeout/.test(err)) return { ok: true, started: true, status: "", reason: "timeout", elapsed };
+    return { ok: false, started: false, error: err.split("\n")[0], elapsed };
+  },
+
+  async interrupt(id) {
+    const r = await run(HERDR_BIN, ["pane", "send-keys", id, "esc"], { timeoutMs: 5000 });
+    return { ok: r.code === 0, how: "esc" };
+  },
+
+  async keys(id, keys) {
+    const r = await run(HERDR_BIN, ["agent", "send-keys", id, ...keys], { timeoutMs: 10000 });
+    return { ok: r.code === 0, error: r.stderr.trim() };
+  },
+
+  /** herdr needs a workspace + tab before a pane exists; the caller does not care. */
+  async open({ name, cwd = HOME, kind = "pi", labels = {} }) {
+    const ws = await herdrJson(["workspace", "list"]);
+    if (!ws.ok) return { ok: false, error: ws.error };
+    let box = (ws.result?.workspaces ?? []).find((w) => w.label === HERDR_BOX);
+    if (!box) {
+      const created = await herdrJson(["workspace", "create", "--label", HERDR_BOX, "--cwd", cwd, "--no-focus"]);
+      if (!created.ok) return { ok: false, error: created.error };
+      box = created.result?.workspace ?? null;
+    }
+    if (!box) return { ok: false, error: "could not create the message-boxes workspace" };
+
+    const tab = await herdrJson(["tab", "create", "--workspace", box.workspace_id, "--label", name, "--cwd", cwd]);
+    if (!tab.ok) return { ok: false, error: tab.error };
+    const tabId = tab.result?.tab?.tab_id ?? "";
+    const paneId = tab.result?.root_pane?.pane_id ?? tab.result?.pane?.pane_id ?? "";
+    if (!tabId || !paneId) return { ok: false, error: "tab created without a pane" };
+
+    const started = await herdrJson(["agent", "start", name, "--kind", kind, "--pane", paneId, "--timeout", "60000"], { timeoutMs: 90000 });
+    if (!started.ok) return { ok: false, error: started.error };
+    return { ok: true, id: paneId, name, agent: kind };
+  },
+
+  async close(id) {
+    const p = await herdrJson(["pane", "get", id]);
+    const tabId = p.result?.pane?.tab_id ?? "";
+    if (tabId) {
+      const r = await herdrJson(["tab", "close", tabId]);
+      return { ok: r.ok };
+    }
+    const direct = await herdrJson(["pane", "close", id]);
+    return { ok: direct.ok };
+  },
+
+  async events({ terminal = "" } = {}) {
+    // One subscriber process that emits the same line shape hc does.
+    let panes = terminal ? [terminal] : [];
+    if (panes.length === 0) {
+      const r = await herdrJson(["agent", "list"]);
+      panes = (r.ok ? (r.result?.agents ?? []) : []).map((a) => a.pane_id);
+    }
+    if (panes.length === 0) return spawn(process.execPath, ["-e", "process.exit(0)"], { stdio: "ignore" });
+
+    const subs = panes.map((p) => ({ type: "pane.agent_status_changed", pane_id: p }));
+    const script = `
+      const net=require("node:net");
+      const s=net.connect(${JSON.stringify(HERDR_SOCK)});
+      s.setEncoding("utf8");
+      s.on("connect",()=>{
+        const subs=${JSON.stringify(subs)};
+        s.write(JSON.stringify({id:"hdship-backend",method:"events.subscribe",params:{subscriptions:subs}})+"\\n");
+      });
+      let buf="";
+      s.on("data",(d)=>{buf+=d;let i;while((i=buf.indexOf("\\n"))>=0){
+        const line=buf.slice(0,i).trim();buf=buf.slice(i+1);if(!line)continue;
+        let m;try{m=JSON.parse(line)}catch{continue}
+        const status=m.params?.agent_status??m.data?.agent_status??null;
+        if(status) process.stdout.write(JSON.stringify({type:"status",terminal:m.params?.pane_id??m.data?.pane_id,status})+"\\n");
+      }});
+      s.on("error",()=>process.exit(0));`;
+    return spawn(process.execPath, ["-e", script], { stdio: ["ignore", "pipe", "pipe"] });
+  },
+};
+
+// ── dispatch ─────────────────────────────────────────────────────────────────
+
+const impl = BACKEND === "herdr" ? herdr : hc;
+
+function argsAfter(argv, flag) {
+  const i = argv.indexOf(flag);
+  return i >= 0 ? argv[i + 1] : undefined;
+}
+function has(argv, flag) { return argv.includes(flag); }
+
+const [cmd, ...argv] = process.argv.slice(2);
+
+try {
+  switch (cmd) {
+    case "backend":
+      out({ ok: true, backend: impl.name });
+      break;
+
+    case "list":
+      out(await impl.list());
+      break;
+
+    case "info": {
+      if (!argv[0]) die("usage: hdship-backend info <target>");
+      out(await impl.info(argv[0]));
+      break;
+    }
+
+    case "status": {
+      if (!argv[0]) die("usage: hdship-backend status <target>");
+      const i = await impl.info(argv[0]);
+      out({ ok: i.ok, id: argv[0], status: i.status ?? "" });
+      break;
+    }
+
+    case "read": {
+      if (!argv[0]) die("usage: hdship-backend read <target> [--lines N] [--screen]");
+      const lines = Number(argsAfter(argv, "--lines") ?? 80);
+      out(await impl.read(argv[0], { lines, screen: has(argv, "--screen") }));
+      break;
+    }
+
+    case "prompt": {
+      if (!argv[0]) die("usage: hdship-backend prompt <target> --text-file F [--timeout MS]");
+      const file = argsAfter(argv, "--text-file");
+      const text = file ? readFileSync(file, "utf8") : (argsAfter(argv, "--text") ?? "");
+      if (!text.trim()) die("empty prompt");
+      const timeoutMs = Number(argsAfter(argv, "--timeout") ?? 600000);
+      const until = (argsAfter(argv, "--until") ?? "done,blocked").split(",").map((s) => s.trim());
+      out(await impl.prompt(argv[0], text, { timeoutMs, until }));
+      break;
+    }
+
+    case "interrupt":
+      if (!argv[0]) die("usage: hdship-backend interrupt <target>");
+      out(await impl.interrupt(argv[0]));
+      break;
+
+    case "keys":
+      if (argv.length < 2) die("usage: hdship-backend keys <target> <key...>");
+      out(await impl.keys(argv[0], argv.slice(1)));
+      break;
+
+    case "open": {
+      const name = argsAfter(argv, "--name");
+      if (!name) die("usage: hdship-backend open --name N [--cwd P] [--kind pi] [--label k=v]");
+      const labels = {};
+      for (let i = 0; i < argv.length; i += 1) {
+        if (argv[i] === "--label" && argv[i + 1]) {
+          const [k, ...rest] = argv[i + 1].split("=");
+          if (k) labels[k] = rest.join("=");
+        }
+      }
+      out(await impl.open({
+        name,
+        cwd: argsAfter(argv, "--cwd") ?? HOME,
+        kind: argsAfter(argv, "--kind") ?? "pi",
+        labels,
+      }));
+      break;
+    }
+
+    case "close":
+      if (!argv[0]) die("usage: hdship-backend close <target>");
+      out(await impl.close(argv[0]));
+      break;
+
+    case "events": {
+      const child = await impl.events({ terminal: argsAfter(argv, "--terminal") ?? "" });
+      child.stdout.pipe(process.stdout);
+      child.stderr.pipe(process.stderr);
+      child.on("close", (code) => process.exit(code ?? 0));
+      break;
+    }
+
+    default:
+      die(`unknown command: ${cmd}\n` + [
+        "  list | info <t> | status <t> | read <t> | prompt <t> --text-file F",
+        "  interrupt <t> | keys <t> <k...> | open --name N | close <t> | events",
+        "  backend   (which one is in use)",
+      ].join("\n"));
+  }
+} catch (e) {
+  die(e?.stack ?? e?.message ?? String(e));
+}

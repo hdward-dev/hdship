@@ -54,8 +54,9 @@ A（pane 1）── hdship send <target> ──►  B（pane 2）
 
 | 组件 | 语言 | 行数 | 对应功能 | 职责 |
 |---|---|---|---|---|
-| `bin/hdship` | bash | ~610 | ① | agent↔agent 接力 CLI：`send` / `done` / `collect` / `blocked` / `answer` |
+| `bin/hdship` | bash | ~640 | ① | agent↔agent 接力 CLI：`send` / `done` / `collect` / `blocked` / `answer` |
 | `bin/hdshipd` | node（零依赖） | ~2300 | ② | 网关守护进程：队列、路由、派发、收获、看门狗 |
+| `bin/hdship-backend` | node（零依赖） | ~430 | ①② | 运行时接缝：一个接口，同时认识 `hc`（桌面版）和 `herdr` |
 | `herdr-plugin/` | node | ~160 | ①② | agent 卡在权限对话框时弹桌面通知（替代轮询） |
 
 渠道适配器（`channels/*.mjs`）是 ② 的外挂部分：`feishu`、`telegram`、`process`。
@@ -74,6 +75,7 @@ cd hdship
 ```
 ~/.local/bin/hdship                                      CLI
 ~/.local/bin/hdshipd                                     网关
+~/.local/bin/hdship-backend                              运行时接缝（hc / herdr）
 ~/.local/lib/hdshipd/channels/{feishu,telegram,process}.mjs   内置适配器
 ~/.herdr-plugins/hdship-notify/                          通知插件
 ~/.agents/skills/hdship/SKILL.md                         agent 用的说明书
@@ -238,6 +240,48 @@ export async function send(ctx, row, text) { // 出站：回答回到这个 sour
 - `telegram` — `getUpdates` 长轮询，`sendMessage` 回传
 - `process` — **不用写 JS**：spawn 一个命令，stdout 每行 JSON 就是一条消息
 
+## 两种运行时：`hc` 与 `herdr`
+
+hdship 不直接调用某个运行时。它通过 `bin/hdship-backend` 说话，那一层认识两种词汇：
+
+| 后端 | 是什么 | 谁在用 |
+|---|---|---|
+| **`hc`**（默认） | `herdr-core`：terminals + labels，`send`/`wait`/`read`/`interrupt` | **herdr 桌面版** |
+| `herdr` | 经典工作区服务：workspace/tab/pane/agent，`agent prompt --wait` | 终端版、以及已有 pane 布局的机器 |
+
+```json
+{ "backend": "hc" }        // 默认，可省略
+{ "backend": "herdr" }     // 切回经典服务
+```
+
+也可以用环境变量覆盖：`HDSHIP_BACKEND=herdr hdshipd run`。查看当前生效的是哪个：
+
+```bash
+hdship-backend backend     # {"ok":true,"backend":"hc"}
+hdshipd doctor             # backend 一行
+```
+
+### 后端层抽象了什么
+
+上面所有代码只认这一套动词，不再区分运行时的资源模型：
+
+| 我们的动词 | `hc` 实现 | `herdr` 实现 |
+|---|---|---|
+| `list` | `hc ls --json`（terminals + `status`） | `herdr agent list`（panes + `agent_status`） |
+| `info` | `hc get` + `ls` | `agent get` + `pane process-info` |
+| `read` | `hc read --lines N` | `pane read --source recent-unwrapped` |
+| `prompt` | `hc send`（看 `started`）→ `hc wait`（拿最终 `status`） | `agent prompt --wait --until …`（原子） |
+| `interrupt` | `hc interrupt` | `pane send-keys esc` |
+| `open` / `close` | `hc run --bg --name …` / `kill`+`rm` | 建 workspace→tab→`agent start` / 关 tab |
+| `events` | `hc events --json` | 裸 socket `events.subscribe` |
+
+有意思的是两边各有胜负：`hc send` 会明确回报 `started: true/false`（"这个 prompt 被接受了吗"），而 `herdr` 的 `agent prompt --wait` 是原子的、没有"发出去了但没开始"的竞态。后端层把两者的差别关在里面。
+
+### hc 上已知的降级
+
+- **没有 transcript 路径**。`herdr` 会告诉你 agent 的会话 jsonl 在哪，网关能直接从里面捞最后一条 `stopReason: "stop"` 的回答；`hc` 不暴露这个，所以结果收获退化为「结果文件 → 屏幕尾部（带质量门）」。degradation 在 `fallbackHarvest` 那节有描述。
+- **没有 workspace/tab**。`message-boxes` 在 hc 下就是「一组带 `hdship.*` 名字的 terminal」，语义一样，视图不同。
+
 ## 消息落在哪：`message-boxes`
 
 外部消息不会劫持你正在用的 pane。每个会话在 `message-boxes` 这个 workspace 里拿自己的 pane：
@@ -346,7 +390,8 @@ hdshipd config                    # 生效的完整配置
 ## 依赖与约束
 
 - node ≥ 22（用到 `node:sqlite`；开发时在 24 上跑）
-- bash ≥ 4、`herdr` 在 `PATH`
+- 一个 agent 运行时：`hc`（herdr-core，桌面版）或 `herdr`（经典服务），选其一
+- bash ≥ 4
 - 零 npm 依赖，**唯一例外**是飞书入站需要的 `@larksuiteoapi/node-sdk`（protobuf 长连接，可选）
 - 单机单用户设计：没有多租户、没有鉴权体系之外的隔离
 
@@ -355,6 +400,7 @@ hdshipd config                    # 生效的完整配置
 ```
 bin/hdship             agent↔agent 接力 CLI
 bin/hdshipd            网关守护进程
+bin/hdship-backend     运行时接缝（hc / herdr）
 channels/              内置渠道适配器（热的，改完即生效）
 herdr-plugin/          herdr 通知插件（agent 卡住时弹窗）
 docs/channels.md       适配器契约

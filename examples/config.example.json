@@ -1,19 +1,22 @@
 {
+  "backend": "hc",
   "port": 9292,
   "bind": "127.0.0.1",
   "token": "",
-
   "defaultTarget": "",
   "routes": [
-    { "source": "feishu", "target": "thread" }
+    {
+      "source": "feishu",
+      "target": "thread"
+    }
   ],
-
   "deadlineSec": 1800,
   "maxConcurrent": 3,
   "promptTimeoutMs": 1800000,
-
-  "outbound": { "mode": "log", "command": [] },
-
+  "outbound": {
+    "mode": "log",
+    "command": []
+  },
   "channels": {
     "feishu": {
       "enabled": true,
@@ -30,11 +33,21 @@
       "attachments": true,
       "maxAttachmentMb": 20
     },
-    "telegram": { "enabled": false, "token": "" },
-    "process": { "enabled": false, "command": [], "restartMs": 5000 }
+    "telegram": {
+      "enabled": false,
+      "token": ""
+    },
+    "process": {
+      "enabled": false,
+      "command": [],
+      "restartMs": 5000
+    }
   },
-
-  "autoProvision": { "enabled": true, "kind": "pi", "cooldownMs": 30000 },
+  "autoProvision": {
+    "enabled": true,
+    "kind": "pi",
+    "cooldownMs": 30000
+  },
   "perConversation": {
     "enabled": true,
     "kind": "pi",
@@ -43,10 +56,21 @@
     "minFreeMb": 4096,
     "idleMinutes": 120
   },
-  "fallbackHarvest": { "enabled": true, "afterMs": 8000, "giveUpAfterMs": 300000 },
-  "blockedTimeout": { "enabled": true, "afterMinutes": 5, "repeatMinutes": 0 },
-  "stuckPane": { "enabled": true, "escAfterMinutes": 20, "killAfterMinutes": 25 },
-
+  "fallbackHarvest": {
+    "enabled": true,
+    "afterMs": 8000,
+    "giveUpAfterMs": 300000
+  },
+  "blockedTimeout": {
+    "enabled": true,
+    "afterMinutes": 5,
+    "repeatMinutes": 0
+  },
+  "stuckPane": {
+    "enabled": true,
+    "escAfterMinutes": 20,
+    "killAfterMinutes": 25
+  },
   "progressIntervalMs": 1500,
   "progressMaxChars": 6000,
   "eventWatch": true,
