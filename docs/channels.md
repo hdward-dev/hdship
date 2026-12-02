@@ -84,3 +84,23 @@ hdshipd progress-watch <pane>     # run the real loop against a live pane
 - Keep secrets in `config.json` (`ctx.config`), never in the adapter file.
 - Adapters may expose pure helpers as named exports (see `feishu.mjs`:
   `conversationKey`, `textOf`, `splitForSend`) so they can be tested offline.
+
+## 整群关掉（`enabled: false`）
+
+`mentionOnly` 说的是「要不要 @ 才响应」，但有时你想的是「这个群我根本不听」。那用 `enabled`：
+
+```json
+"chatPolicies": {
+  "oc_8f3a7ee282464f6691db1c65c8efcf74": { "enabled": false }
+}
+```
+
+效果：该群的任何消息都在**下载附件、查历史、进队列之前**就被丢弃，只在这个进程里第一次遇到时记一行
+
+```
+chat oc_8f3a… is disabled in chatPolicies — ignoring it from now on
+```
+
+启动日志也会列出来：`chat policies: … | not listening: efcf74`。
+
+机器人仍在群里（飞书那边照常显示在线），只是我们不理它。想恢复就删掉那条配置并重启。

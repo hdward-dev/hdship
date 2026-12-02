@@ -204,6 +204,7 @@ cd ~/.local/lib/hdshipd && npm i @larksuiteoapi/node-sdk    # ~42MB，只有 fei
 |---|---|---|
 | @ 门禁 | `mentionOnly` / `chatPolicies.<chat_id>.mentionOnly` | 群里是否必须被 @ 才处理；私聊不受此限 |
 | 发送者门禁 | `allowedOpenIds` / `chatPolicies.<chat_id>.allowedOpenIds` | 谁有资格驱动 agent；空 = 不限 |
+| 整群开关 | `chatPolicies.<chat_id>.enabled: false` | 这个群**完全不监听**（连附件和历史都不拉） |
 
 「@机器人」和「@你本人」都算触发（`mentionOpenIds` 默认回落到 `allowedOpenIds`）。
 每个群可以单独覆盖，例如只让产品群全收、技术群必须 @：

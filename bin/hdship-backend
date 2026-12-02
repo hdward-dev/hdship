@@ -95,6 +95,19 @@ function statusParts(raw) {
 }
 
 /** Normalise whatever an agent runtime calls "state" into our vocabulary. */
+/** Runtime target names are [a-z][a-z0-9_-]{0,31}. Enforce it here too, so a
+ * bad name is a clear local warning instead of a runtime rejection later. */
+function safeName(name) {
+  let n = String(name ?? "").toLowerCase()
+    .replace(/[^a-z0-9_-]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, 32)
+    .replace(/-+$/g, "");
+  if (!n) n = "term-" + Date.now().toString(36);
+  if (!/^[a-z]/.test(n)) n = ("c" + n).slice(0, 32);
+  return n;
+}
+
 function normaliseStatus(raw) {
   const s = String(raw ?? "").toLowerCase();
   if (["blocked", "needs_attention", "waiting_for_input"].includes(s)) return "blocked";
@@ -207,12 +220,14 @@ const hc = {
   },
 
   async open({ name, cwd = HOME, kind = "pi", labels = {} }) {
-    const args = ["run", "--bg", "--json", "--name", name, "--cwd", cwd];
+    const safe = safeName(name);
+    if (safe !== name) console.error(`hdship-backend: renamed target "${name}" to "${safe}"`);
+    const args = ["run", "--bg", "--json", "--name", safe, "--cwd", cwd];
     // hc has no space/tab primitive, but the herdr desktop app groups terminals
     // by the `where` label ("space / tab"). Setting it is what makes our
     // conversation terminals appear under message-boxes in the UI instead of
     // floating ungrouped.
-    const where = labels.where ?? `${BOX_LABEL} / ${name}`;
+    const where = labels.where ?? `${BOX_LABEL} / ${safe}`;
     args.push("--label", `where=${where}`);
     for (const [k, v] of Object.entries(labels)) {
       if (k !== "where") args.push("--label", `${k}=${v}`);
@@ -221,7 +236,7 @@ const hc = {
     const r = await run(HC_BIN, args, { timeoutMs: 60000 });
     if (r.code !== 0) return { ok: false, error: r.stderr.trim() || "hc run failed" };
     const j = jsonOf(r.stdout) ?? {};
-    return { ok: true, id: j.address ?? "", name: j.name ?? name, agent: j.agent ?? kind, where: j.where ?? where };
+    return { ok: true, id: j.address ?? "", name: j.name ?? safe, agent: j.agent ?? kind, where: j.where ?? where };
   },
 
   async close(id) {
@@ -353,6 +368,9 @@ const herdr = {
 
   /** herdr needs a workspace + tab before a pane exists; the caller does not care. */
   async open({ name, cwd = HOME, kind = "pi", labels = {} }) {
+    const safe = safeName(name);
+    if (safe !== name) console.error(`hdship-backend: renamed target "${name}" to "${safe}"`);
+    name = safe;
     const ws = await herdrJson(["workspace", "list"]);
     if (!ws.ok) return { ok: false, error: ws.error };
     let box = (ws.result?.workspaces ?? []).find((w) => w.label === HERDR_BOX);

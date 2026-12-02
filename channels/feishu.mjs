@@ -196,6 +196,8 @@ export function cardJson(title, markdown) {
 // ── runtime (one per loaded module instance) ─────────────────────────────────
 
 let RT = null;
+/** chats we were told to ignore; logs the reason once, not per message. */
+const muted = new Set();
 
 /** Rows whose result already went out. A late progress tick must not reopen a
  * card that was just finalised (the agent can post its result before its turn
@@ -257,7 +259,9 @@ export async function start(ctx) {
   const summary = Object.entries(policies)
     .map(([id, p]) => `${String(id).slice(-6)}=${p?.mentionOnly === false ? "all-msgs" : "mention-only"}`)
     .join(" ");
-  ctx.log(`chat policies: ${summary || "(none — global default)"} | default mentionOnly=${ctx.config.mentionOnly !== false}`);
+  const off = Object.entries(policies).filter(([, p]) => p?.enabled === false).map(([id]) => String(id).slice(-6));
+  ctx.log(`chat policies: ${summary || "(none — global default)"} | default mentionOnly=${ctx.config.mentionOnly !== false}` +
+    (off.length ? ` | not listening: ${off.join(",")}` : ""));
 
   if (ctx.config.mentionOnly === false) {
     ctx.warn("OPEN GATE (global): mentionOnly=false — every chat takes every message");
@@ -366,12 +370,16 @@ export function mentionTriggers(ctx, botOpenId) {
  */
 export function chatPolicy(ctx, chatId) {
   const entry = (ctx.config.chatPolicies ?? {})[String(chatId ?? "")] ?? {};
+  // A chat can be switched off entirely — not "only when addressed", but "do
+  // not listen here at all". Useful for busy groups the bot was added to for
+  // other reasons, or where another bot already answers.
+  const enabled = entry.enabled !== false;
   const mentionOnly = entry.mentionOnly !== undefined
     ? entry.mentionOnly !== false
     : ctx.config.mentionOnly !== false;
   const allowedOpenIds = (entry.allowedOpenIds ?? ctx.config.allowedOpenIds ?? [])
     .map(str).filter(Boolean);
-  return { mentionOnly, allowedOpenIds };
+  return { enabled, mentionOnly, allowedOpenIds };
 }
 
 export function isAddressed(ev, triggers) {
@@ -403,6 +411,14 @@ async function handleMessage(ctx, rest, botOpenId, raw) {
 
   const senderOpenId = first(ev.sender?.sender_id?.open_id, ev.sender?.sender_id?.user_id);
   const policy = chatPolicy(ctx, msg.chat_id);
+  if (!policy.enabled) {
+    // Silent by design: say it once per chat per process, not per message.
+    if (!muted.has(String(msg.chat_id))) {
+      muted.add(String(msg.chat_id));
+      ctx.log(`chat ${str(msg.chat_id)} is disabled in chatPolicies — ignoring it from now on`);
+    }
+    return;
+  }
   if (policy.allowedOpenIds.length > 0 && !policy.allowedOpenIds.includes(senderOpenId)) {
     ctx.log(`ignored ${senderOpenId || "unknown sender"} (not in allowedOpenIds for ${str(msg.chat_id).slice(-6) || "this chat"})`);
     return;

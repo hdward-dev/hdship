@@ -721,9 +721,20 @@ async function blockedDialog(pane) {
   return lines.slice(-8).join("\n").slice(0, 700);
 }
 
+/** Errors from a runtime arrive as JSON; a chat message should read like prose. */
+function humaniseError(reason) {
+  const text = String(reason ?? "");
+  const msg = /"message"\s*:\s*"((?:[^"\\]|\\.)*)"/.exec(text);
+  if (msg) return msg[1].replace(/\\"/g, '"').slice(0, 300);
+  const code = /"code"\s*:\s*"([^"]+)"/.exec(text);
+  if (code) return code[1];
+  return text.replace(/\s+/g, " ").slice(0, 300) || "unknown error";
+}
+
 /** Report a failed turn back to whoever asked, when that channel can reply. */
 async function notifyFailure(row, reason) {
-  const sent = await channelSend(row, `⚠️ 处理失败：${reason}`);
+  const human = humaniseError(reason);
+  const sent = await channelSend(row, `⚠️ 处理失败：${human}\n（消息还在队列里，修好后可以重跑）`);
   if (!sent) log(`failure on ${row.id} not deliverable (channel "${row.source}" has no send hook)`);
 }
 
@@ -928,13 +939,9 @@ function startProgress(cfg, row, ch) {
     if (stopped || busy) return;
     busy = true;
     try {
-      const r = await herdr(
-        ["pane", "read", row.target, "--source", "recent-unwrapped", "--lines", "160"],
-        { timeoutMs: 8000 },
-      );
-      if (r.code !== 0 || stopped) return;
-
-      const lines = cleanLines(r.out);
+      const read = await bk(["read", row.target, "--lines", "160"], { timeoutMs: 8000 });
+      if (!read.ok || stopped) return;
+      const lines = cleanLines(read.text);
       if (baseline === null) {
         // First sample: everything here predates our prompt's output.
         baseline = new Set(lines);
@@ -1861,15 +1868,19 @@ function asciiSlug(s, max = 16) {
  * Two names per conversation: an ASCII one herdr will accept as an agent name,
  * and a human one for the tab (Chinese group names are the norm here).
  */
+/**
+ * Two names per conversation:
+ *   agent — stable machine name, derived from the THREAD ONLY, so it never
+ *           changes when a chat gets renamed or a message arrives without a title;
+ *   tab   — human label, free text (Chinese, spaces, @), for the UI only.
+ * Mixing them up is how `agent start "技术协助群@张耀宇 · 34d9"` happened.
+ */
 function conversationNames(channel, title, thread) {
   const hash = shortHash(String(thread));
   const chan = asciiSlug(channel, 10) || "chan";
-  const fromTitle = asciiSlug(title, 14);
-  const fromThread = asciiSlug(String(thread).replace(/^[a-z]+:/i, ""), 14);
-  // A Chinese group name slugifies to almost nothing; fall back to the id tail.
-  const base = fromTitle.length >= 3 ? fromTitle : (fromThread || fromTitle || "conv");
-  let agent = `${chan}-${base}-${hash}`.slice(0, 32).replace(/-+$/g, "");
-  if (!/^[a-z]/.test(agent)) agent = `c${agent}`.slice(0, 32);
+  const fromThread = asciiSlug(String(thread).replace(/^[a-z]+:/i, ""), 18) || "conv";
+  let agent = `${chan}-${fromThread}-${hash}`.slice(0, 32).replace(/-+$/g, "");
+  if (!/^[a-z]/.test(agent)) agent = `c${agent}`.slice(0, 32).replace(/-+$/g, "");
   const tab = `${title || thread} · ${hash}`.slice(0, 40);
   return { agent, tab };
 }
@@ -1897,8 +1908,17 @@ async function conversationPane(cfg, row, q) {
   if (existing) {
     // Still alive → reuse. A pane id alone is not proof: the session may have
     // ended while the pane shell survived, and ensureBoxPane restarts the agent.
+    // Resolve by the machine name (never by the stored human label).
     q.convTouch.run(MONO(), channel, thread);
-    return (await ensureBoxPane(existing.label, pc.kind || "pi")).pane;
+    const names = conversationNames(channel, row.title, thread);
+    const got = await ensureBoxPane(names.agent, pc.kind || "pi", { tabLabel: names.tab });
+    // It may have been rebuilt elsewhere (the old pane was closed or its agent
+    // vanished); the map must follow, or the next message looks at a dead id.
+    if (got.pane && got.pane !== existing.pane) {
+      q.convUpsert.run(channel, thread, got.pane, names.tab, Number(existing.created_at) || MONO(), MONO());
+      log(`conversation ${channel}/${thread} moved ${existing.pane} → ${got.pane}`);
+    }
+    return got.pane;
   }
 
   // Three independent ceilings. A pane costs ~220MB RSS, so the memory floor is
