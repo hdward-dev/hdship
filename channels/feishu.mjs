@@ -468,6 +468,7 @@ async function handleMessage(ctx, rest, botOpenId, raw) {
   const allFiles = [...files, ...historyFiles];
   const attached = allFiles.map((f) => `[附件] ${f.path} (${f.kind}, ${f.size} B)`).join("\n");
   const body = [
+    history.root ? `--- 话题（这条线程在说什么）---\n${history.root}\n--- 以上为话题 ---` : "",
     history.text ? `--- 该会话最近消息 ---\n${history.text}\n--- 以上为历史 ---` : "",
     text || "(用户只发送了附件)",
     attached,
@@ -561,47 +562,96 @@ async function collectHistoryAttachments(ctx, rest, items, currentMessageId, bud
   return saved;
 }
 /**
- * Context for the current message. In a topic group the unit of context is the
- * thread: chat-scoped history there returns *other* conversations, which is
- * worse than no context at all. Returns the rendered block plus the raw items so
- * their images can be fetched too.
+ * Context for the current message.
+ *
+ * In a topic group the unit of context is the THREAD: chat-scoped history there
+ * returns *other* conversations, which is worse than no context at all.
+ *
+ * The window has to cover BOTH ends of a thread, because they carry different
+ * things: the root says what the thread is about and the screenshots are usually
+ * posted right after it, while the newest messages hold the question being
+ * answered. Taking only the newest N silently dropped the screenshots; taking
+ * only the oldest lost the question.
+ *
+ * Returns { root, text, items }:
+ *   root  — one line for the thread's first message, or ""
+ *   text  — newest `historyMessages` lines, current message and root excluded
+ *   items — root + attachment-bearing early messages + the messages behind text
  */
 export async function historyBlock(ctx, rest, msg, currentMessageId) {
   const want = num(ctx.config.historyMessages, 0);
-  if (want <= 0) return { text: "", items: [] };
-
   const threadId = str(msg.thread_id);
   const chatId = str(msg.chat_id);
-  const containerId = threadId || chatId;
-  if (!containerId) return { text: "", items: [] };
+  if (want <= 0 || (!threadId && !chatId)) return { root: "", text: "", items: [] };
 
-  // Threads read oldest-first so the root line leads; chats read newest-first.
-  const items = threadId
-    ? await rest.listMessages(containerId, Math.min(want + 1, 50), { type: "thread", sort: "ByCreateTimeAsc" })
-    : await rest.listMessages(containerId, Math.min(want + 1, 50));
+  const head = threadId
+    ? await rest.listMessages(threadId, Math.min(want * 3, 30), { type: "thread", sort: "ByCreateTimeAsc" }).catch(() => [])
+    : [];
+  const tail = threadId
+    ? await rest.listMessages(threadId, Math.min(want + 1, 50), { type: "thread", sort: "ByCreateTimeDesc" })
+    : await rest.listMessages(chatId, Math.min(want + 1, 50));
 
-  const ordered = threadId ? items : items.slice().reverse();
-  const picked = [];
-  const lines = [];
-  for (const item of ordered) {
-    const id = str(item?.message_id);
-    if (!id || id === currentMessageId) continue;
-    if (str(item?.deleted)) continue;
-    const body = textOf({ message: { message_type: item?.msg_type, content: item?.body?.content, mentions: [] } });
-    const files = attachmentKeysOf(item);
-    if (!body && files.length === 0) continue;
-    picked.push(item);
-    const who = first(item?.sender_name, item?.sender?.id, item?.sender?.sender_id?.open_id) || "?";
-    const ts = Number(item?.create_time ?? 0);
-    // Local HH:MM — the agent reads these as "when did this happen", so UTC would mislead.
-    const clock = Number.isFinite(ts) && ts > 0 ? new Date(ts).toTimeString().slice(0, 5) : "";
-    const isRoot = !str(item?.root_id) || str(item?.root_id) === id;
-    const label = body
-      ? body.slice(0, 300).replace(/\n/g, " ")
-      : `[${str(item?.msg_type) || "附件"} ×${files.length}]`;
-    lines.push(`- ${clock ? `[${clock}] ` : ""}${isRoot ? "(线程开头) " : ""}${who.slice(0, 20)}: ${label}`);
+  const rootId = str(msg.root_id) || str(head[0]?.message_id);
+  const rootItem = threadId
+    ? (head.find((it) => str(it?.message_id) === rootId)
+      ?? (rootId && rootId !== currentMessageId ? await rest.getMessage(rootId).catch(() => null) : null))
+    : null;
+
+  const usable = (it) => it
+    && str(it.message_id)
+    && str(it.message_id) !== currentMessageId
+    && !str(it.deleted);
+
+  // Newest-first, deduped, root excluded from the text list.
+  const seen = new Set();
+  const ordered = [];
+  for (const it of tail) {
+    if (!usable(it) || str(it.message_id) === rootId || seen.has(str(it.message_id))) continue;
+    seen.add(str(it.message_id));
+    ordered.push(it);
   }
-  return { text: lines.slice(-want).join("\n"), items: picked.slice(-want) };
+
+  const textItems = [];
+  const lines = [];
+  for (const it of ordered) {
+    const body = textOf({ message: { message_type: it.msg_type, content: it.body?.content, mentions: [] } });
+    const files = attachmentKeysOf(it);
+    if (!body && files.length === 0) continue;
+    textItems.push(it);
+    lines.push(`- ${lineFor(it, body, files)}`);
+    if (textItems.length >= want) break;
+  }
+
+  // Early messages are kept for their files even when their text falls outside
+  // the window — that is where screenshots live.
+  const earlyFiles = [];
+  for (const it of head) {
+    if (!usable(it) || str(it.message_id) === rootId) continue;
+    const refs = attachmentKeysOf(it);
+    if (refs.length === 0) continue;
+    if (seen.has(str(it.message_id))) continue;
+    earlyFiles.push(it);
+  }
+
+  const root = rootItem && str(rootItem.message_id) !== currentMessageId
+    ? lineFor(rootItem, textOf({ message: { message_type: rootItem.msg_type, content: rootItem.body?.content, mentions: [] } }), attachmentKeysOf(rootItem))
+    : "";
+
+  return {
+    root,
+    text: lines.slice().reverse().join("\n"),
+    items: [...(rootItem ? [rootItem] : []), ...earlyFiles, ...textItems.slice().reverse()],
+  };
+}
+
+/** One context line: "[13:22] who: text-or-[image ×2]". */
+function lineFor(item, body, files) {
+  const who = first(item?.sender_name, item?.sender?.id, item?.sender?.sender_id?.open_id) || "?";
+  const ts = Number(item?.create_time ?? 0);
+  // Local HH:MM — the agent reads these as "when did this happen".
+  const clock = ts > 0 ? new Date(ts).toTimeString().slice(0, 5) : "-";
+  const label = body ? body.slice(0, 300).replace(/\n/g, " ") : `[${str(item?.msg_type) || "附件"} ×${files.length}]`;
+  return `[${clock}] ${who.slice(0, 20)}: ${label}`;
 }
 
 // ── streaming (live card) ────────────────────────────────────────────────────
@@ -783,6 +833,14 @@ function makeRest({ origin, appId, appSecret }) {
       const j = await r.json().catch(() => ({}));
       if (j.code !== 0) throw Object.assign(new Error(`${j.code}: ${j.msg ?? r.status}`), { response: { data: j } });
       return j;
+    },
+
+    /** One message by id — used to fetch a thread's root when it is out of window. */
+    async getMessage(messageId) {
+      const r = await authed(`/open-apis/im/v1/messages/${encodeURIComponent(messageId)}`);
+      const j = await r.json().catch(() => ({}));
+      if (j.code !== 0) throw Object.assign(new Error(`${j.code}: ${j.msg ?? r.status}`), { response: { data: j } });
+      return j?.data?.items?.[0] ?? null;
     },
 
     /**
