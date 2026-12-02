@@ -453,21 +453,30 @@ async function handleMessage(ctx, rest, botOpenId, raw) {
 
   const history = await historyBlock(ctx, rest, msg, messageId).catch((e) => {
     ctx.warn(`history failed: ${describe(e)}`);
-    return "";
+    return { text: "", items: [] };
   });
+
+  // Screenshots that *are* the question usually arrive in the thread without an
+  // @, so no event ever reaches us for them — pull them from the thread window.
+  const historyFiles = await collectHistoryAttachments(ctx, rest, history.items, messageId, 6)
+    .catch((e) => { ctx.warn(`history attachments failed: ${describe(e)}`); return []; });
 
   const thread = conversationKey(ev);
   ctx.kv.set(`conv:${thread}`, messageId);
   const label = await chatLabel(ctx, rest, msg, senderOpenId).catch(() => thread.slice(0, 16));
 
-  const attached = files.map((f) => `[附件] ${f.path} (${f.kind}, ${f.size} B)`).join("\n");
+  const allFiles = [...files, ...historyFiles];
+  const attached = allFiles.map((f) => `[附件] ${f.path} (${f.kind}, ${f.size} B)`).join("\n");
   const body = [
-    history ? `--- 该会话最近消息 ---\n${history}\n--- 以上为历史 ---` : "",
+    history.text ? `--- 该会话最近消息 ---\n${history.text}\n--- 以上为历史 ---` : "",
     text || "(用户只发送了附件)",
     attached,
   ].filter(Boolean).join("\n\n");
 
-  ctx.log(`in ← ${thread}: ${(text || "(附件)").slice(0, 50).replace(/\n/g, " ")}${files.length ? ` +${files.length} file(s)` : ""}${isGroup ? `  提及=${describeMentions(msg)}` : ""}`);
+  ctx.log(`in ← ${thread}: ${(text || "(附件)").slice(0, 50).replace(/\n/g, " ")}` +
+    `${allFiles.length ? ` +${allFiles.length} file(s)` : ""}` +
+    `${history.items.length ? ` [${history.items.length} context msg]` : ""}` +
+    `${isGroup ? `  提及=${describeMentions(msg)}` : ""}`);
 
   const accepted = ctx.ingest({
     thread,
@@ -485,65 +494,114 @@ async function handleMessage(ctx, rest, botOpenId, raw) {
 }
 
 /** Pull image/file/audio/video resources into the workspace via ctx.files. */
-async function collectAttachments(ctx, rest, msg) {
-  const messageId = str(msg.message_id);
-  const type = str(msg.message_type);
-  const content = parseContent(msg.content) ?? {};
-  const maxBytes = num(ctx.config.maxAttachmentMb, 20) * 1024 * 1024;
-  const saved = [];
-
-  const grab = async (fileKey, kind, name, mime, resourceType) => {
-    const key = str(fileKey);
-    if (!key) return;
-    const { buffer, contentType } = await rest.downloadResource(messageId, key, resourceType, maxBytes);
-    const realMime = str(contentType) || str(mime);
-    const base = str(name) || `${kind}-${key.slice(-8)}${extFor(realMime)}`;
-    const hit = ctx.files.save({
-      messageId, kind, sourceKey: key, mime: realMime, buffer, name: base,
-    });
-    saved.push({ ...hit, kind });
+/** File references in one message, whatever shape it arrived in (event or REST item). */
+export function attachmentKeysOf(raw) {
+  const m = raw?.message
+    ? { message_id: raw.message.message_id, msg_type: raw.message.message_type, content: raw.message.content }
+    : { message_id: raw?.message_id, msg_type: raw?.msg_type, content: raw?.body?.content };
+  const type = str(m.msg_type);
+  const content = parseContent(m.content) ?? {};
+  const out = [];
+  const push = (key, kind, name, mime, resourceType) => {
+    if (str(key)) out.push({ key: str(key), kind, name: str(name), mime: str(mime), resourceType });
   };
 
-  if (type === "image") await grab(content.image_key, "image", "", "image/png", "image");
-  else if (type === "file") await grab(content.file_key, "file", str(content.file_name), "", "file");
-  else if (type === "audio") await grab(content.file_key, "audio", "voice.opus", "audio/opus", "file");
-  else if (type === "media") await grab(content.file_key, "video", str(content.file_name) || "video.mp4", "", "file");
+  if (type === "image") push(content.image_key, "image", "", "image/png", "image");
+  else if (type === "file") push(content.file_key, "file", content.file_name, "", "file");
+  else if (type === "audio") push(content.file_key, "audio", "voice.opus", "audio/opus", "file");
+  else if (type === "media") push(content.file_key, "video", content.file_name ?? "video.mp4", "", "file");
   else if (type === "post") {
     const root = postRoot(content);
-    const nodes = (Array.isArray(root?.content) ? root.content : []).flat();
-    for (const node of nodes) {
-      if (node?.tag === "img" && str(node.image_key)) {
-        await grab(node.image_key, "image", "", "image/png", "image");
-      }
+    for (const node of (Array.isArray(root?.content) ? root.content : []).flat()) {
+      if (node?.tag === "img") push(node.image_key, "image", "", "image/png", "image");
     }
   }
+  return out;
+}
 
+/** Download and file every attachment of one message. */
+async function downloadAttachments(ctx, rest, messageId, refs) {
+  const maxBytes = num(ctx.config.maxAttachmentMb, 20) * 1024 * 1024;
+  const saved = [];
+  for (const ref of refs) {
+    try {
+      const { buffer, contentType } = await rest.downloadResource(messageId, ref.key, ref.resourceType, maxBytes);
+      const realMime = str(contentType) || ref.mime;
+      const base = ref.name || `${ref.kind}-${ref.key.slice(-8)}${extFor(realMime)}`;
+      const hit = ctx.files.save({ messageId, kind: ref.kind, sourceKey: ref.key, mime: realMime, buffer, name: base });
+      saved.push({ ...hit, kind: ref.kind });
+    } catch (e) {
+      ctx.warn(`attachment ${ref.key.slice(-8)} of ${messageId} failed: ${describe(e)}`);
+    }
+  }
   return saved;
 }
 
-/** Recent messages for context, oldest first. 0 in config disables it. */
-async function historyBlock(ctx, rest, msg, currentMessageId) {
-  const want = num(ctx.config.historyMessages, 0);
-  if (want <= 0) return "";
-  const chatId = str(msg.chat_id);
-  if (!chatId) return "";
+async function collectAttachments(ctx, rest, msg) {
+  return downloadAttachments(ctx, rest, str(msg.message_id), attachmentKeysOf({ message: msg }));
+}
 
-  const items = await rest.listMessages(chatId, Math.min(want + 1, 50));
+/**
+ * Attachments referenced by recent messages in the same thread. The screenshots
+ * that *are* the question are usually posted without an @, so they never reach
+ * us as events — but they do reach us here.
+ */
+async function collectHistoryAttachments(ctx, rest, items, currentMessageId, budget = 6) {
+  if (ctx.config.historyAttachments === false) return [];
+  const saved = [];
+  for (const item of items) {
+    if (saved.length >= budget) break;
+    const id = str(item?.message_id);
+    if (!id || id === currentMessageId) continue;
+    const refs = attachmentKeysOf(item);
+    if (refs.length === 0) continue;
+    const got = await downloadAttachments(ctx, rest, id, refs.slice(0, budget - saved.length));
+    saved.push(...got);
+  }
+  return saved;
+}
+/**
+ * Context for the current message. In a topic group the unit of context is the
+ * thread: chat-scoped history there returns *other* conversations, which is
+ * worse than no context at all. Returns the rendered block plus the raw items so
+ * their images can be fetched too.
+ */
+export async function historyBlock(ctx, rest, msg, currentMessageId) {
+  const want = num(ctx.config.historyMessages, 0);
+  if (want <= 0) return { text: "", items: [] };
+
+  const threadId = str(msg.thread_id);
+  const chatId = str(msg.chat_id);
+  const containerId = threadId || chatId;
+  if (!containerId) return { text: "", items: [] };
+
+  // Threads read oldest-first so the root line leads; chats read newest-first.
+  const items = threadId
+    ? await rest.listMessages(containerId, Math.min(want + 1, 50), { type: "thread", sort: "ByCreateTimeAsc" })
+    : await rest.listMessages(containerId, Math.min(want + 1, 50));
+
+  const ordered = threadId ? items : items.slice().reverse();
+  const picked = [];
   const lines = [];
-  for (const item of items.slice().reverse()) {
+  for (const item of ordered) {
     const id = str(item?.message_id);
     if (!id || id === currentMessageId) continue;
     if (str(item?.deleted)) continue;
     const body = textOf({ message: { message_type: item?.msg_type, content: item?.body?.content, mentions: [] } });
-    if (!body) continue;
+    const files = attachmentKeysOf(item);
+    if (!body && files.length === 0) continue;
+    picked.push(item);
     const who = first(item?.sender_name, item?.sender?.id, item?.sender?.sender_id?.open_id) || "?";
     const ts = Number(item?.create_time ?? 0);
-    const clock = Number.isFinite(ts) && ts > 0
-      ? new Date(ts).toISOString().slice(11, 16)
-      : "";
-    lines.push(`- ${clock ? `[${clock}] ` : ""}${who.slice(0, 20)}: ${body.slice(0, 300).replace(/\n/g, " ")}`);
+    // Local HH:MM — the agent reads these as "when did this happen", so UTC would mislead.
+    const clock = Number.isFinite(ts) && ts > 0 ? new Date(ts).toTimeString().slice(0, 5) : "";
+    const isRoot = !str(item?.root_id) || str(item?.root_id) === id;
+    const label = body
+      ? body.slice(0, 300).replace(/\n/g, " ")
+      : `[${str(item?.msg_type) || "附件"} ×${files.length}]`;
+    lines.push(`- ${clock ? `[${clock}] ` : ""}${isRoot ? "(线程开头) " : ""}${who.slice(0, 20)}: ${label}`);
   }
-  return lines.slice(-want).join("\n");
+  return { text: lines.slice(-want).join("\n"), items: picked.slice(-want) };
 }
 
 // ── streaming (live card) ────────────────────────────────────────────────────
@@ -727,11 +785,15 @@ function makeRest({ origin, appId, appSecret }) {
       return j;
     },
 
-    async listMessages(chatId, pageSize) {
+    /**
+     * List messages from a container. A topic group's context is the THREAD, not
+     * the chat — pulling chat-scoped history there returns other conversations.
+     */
+    async listMessages(containerId, pageSize, { type = "chat", sort = "ByCreateTimeDesc" } = {}) {
       const q = new URLSearchParams({
-        container_id_type: "chat",
-        container_id: chatId,
-        sort_type: "ByCreateTimeDesc",
+        container_id_type: type,
+        container_id: containerId,
+        sort_type: sort,
         page_size: String(pageSize),
         with_sender_name: "true",
       });

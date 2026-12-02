@@ -104,3 +104,23 @@ chat oc_8f3a… is disabled in chatPolicies — ignoring it from now on
 启动日志也会列出来：`chat policies: … | not listening: efcf74`。
 
 机器人仍在群里（飞书那边照常显示在线），只是我们不理它。想恢复就删掉那条配置并重启。
+
+## 话题群：上下文是线程，不是群
+
+话题群（topic group）里每条消息都属于一个 thread。拉历史时必须用
+`container_id_type=thread&container_id=<thread_id>` —— 用 `chat` 会拉回**同群其它话题**的消息，
+对 agent 来说是「给错的上下文」，比没有更糟。
+
+feishu 适配器的行为：
+
+- 有 `thread_id` → 线程作用域、按时间正序，根消息标 `(线程开头)`
+- 没有 → 群作用域、按时间倒序（普通群没有话题）
+- 线程窗口里的**附件也会下载**（默认最多 6 个）：
+  截图常常是不带 @ 直接发的，那些消息不会作为事件到达，但会出现在线程历史里
+
+```json
+"historyMessages": 6,        // 带几条上下文
+"historyAttachments": true   // 要不要把线程里的附件也拉下来
+```
+
+时间戳用本地时间（`13:22` 而不是 UTC 的 `05:22`）—— agent 读它判断"什么时候发生的"。
