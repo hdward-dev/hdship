@@ -349,3 +349,24 @@ hc ls --json | node -e '...'   # 每条有 where 和 labels
 
 `hdshipd box close` 现在会自己拦：目标不是我们建的会直接拒绝（退出码 1），除非显式 `--force`。
 `hdshipd box gc` 只回收 `conversations` 表里记录的目标，不会碰其它。
+
+## 自己是谁：A 的地址从哪来
+
+`hdship send` 要记录「A 在哪」，对端完成时才回得来。地址按运行时取自环境变量：
+
+| 运行时 | A 的地址来自 |
+|---|---|
+| hc | `HC_TERMINAL_ID`（hc 会注入，例如 `t1g`） |
+| herdr | `HERDR_PANE_ID`（例如 `w9:pF`） |
+
+注意 hc 终端里**也会看到 `HERDR_PANE_ID`** —— 那是从启动 hc 的进程继承来的脏值，指向一个跟这个
+终端无关的 herdr pane。所以只能按运行时选，不能"哪个变量有值就用哪个"。
+
+环境变量拿不到时（包装脚本、daemon 里）显式指定：
+
+```sh
+hdship send b-side --task "..." --from my-terminal-name
+HDSHIP_SELF=my-terminal-name hdship send ...
+```
+
+两个都没有的话 `send` 会警告：对端无法唤醒你，只能 `hdship collect` 拉结果。

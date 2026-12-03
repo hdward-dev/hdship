@@ -186,13 +186,16 @@ const hc = {
    * actually started working on it, `wait` reports the turn's outcome. Keeping
    * them separate lets us tell "rejected" from "still running".
    */
-  async prompt(id, text, { timeoutMs = 600000, until = ["done", "blocked"] } = {}) {
+  async prompt(id, text, { timeoutMs = 600000, until = ["done", "blocked"], wait = true } = {}) {
     const sent = await run(HC_BIN, ["send", id, "--json", text]);
     if (sent.code !== 0) return { ok: false, started: false, error: sent.stderr.trim() || "hc send failed" };
     const sj = jsonOf(sent.stdout) ?? {};
     if (sj.started === false) {
       return { ok: true, started: false, status: normaliseStatus(sj.status), reason: "not-started" };
     }
+    // Fire-and-forget: hand it over and return. Waiting on a terminal that never
+    // reports turns (a plain shell) used to block the sender for the full timeout.
+    if (!wait) return { ok: true, started: true, status: normaliseStatus(sj.status), reason: "submitted" };
 
     const t0 = Date.now();
     const waited = await run(HC_BIN, ["wait", id, "--json"], { timeoutMs });
@@ -344,7 +347,13 @@ const herdr = {
     return r.code === 0 ? { ok: true, text: r.stdout, why: null } : { ok: false, error: r.stderr.trim() };
   },
 
-  async prompt(id, text, { timeoutMs = 600000, until = ["done", "blocked"] } = {}) {
+  async prompt(id, text, { timeoutMs = 600000, until = ["done", "blocked"], wait = true } = {}) {
+    if (!wait) {
+      const r0 = await run(HERDR_BIN, ["agent", "prompt", id, text], { timeoutMs: 30000 });
+      return r0.code === 0
+        ? { ok: true, started: true, status: "", reason: "submitted" }
+        : { ok: false, started: false, error: (r0.stderr || r0.stdout).trim().split("\n")[0] };
+    }
     const args = ["agent", "prompt", id, text, "--wait"];
     for (const u of until) args.push("--until", u);
     args.push("--timeout", String(timeoutMs));
@@ -487,7 +496,7 @@ try {
       if (!text.trim()) die("empty prompt");
       const timeoutMs = Number(argsAfter(argv, "--timeout") ?? 600000);
       const until = (argsAfter(argv, "--until") ?? "done,blocked").split(",").map((s) => s.trim());
-      out(await impl.prompt(argv[0], text, { timeoutMs, until }));
+      out(await impl.prompt(argv[0], text, { timeoutMs, until, wait: !has(argv, "--no-wait") }));
       break;
     }
 

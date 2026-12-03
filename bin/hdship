@@ -21,12 +21,19 @@ DEFAULT_DEADLINE=30m
 #   herdr  the classic workspace server.
 BACKEND_BIN="${HDSHIP_BACKEND_BIN:-hdship-backend}"
 # hc has no pane ids, so HDSHIP_SELF wins when both are present.
-# A's own address. HERDR_PANE_ID only makes sense on the herdr runtime; if this
-# shell is driving hc, a herdr pane id is not a target there.
+# A's own address, per runtime.
+#
+# hc terminals export HC_TERMINAL_ID (their own address) — but they *also* inherit
+# a stale HERDR_PANE_ID from whatever process started the hc server, which points
+# at a herdr pane that has nothing to do with this terminal. So pick by backend,
+# never "whichever variable happens to be set".
 SELF_ENV="${HDSHIP_SELF:-}"
 self_pane() {
   if [ -n "$SELF_ENV" ]; then printf '%s' "$SELF_ENV"; return; fi
-  if [ "$(current_backend)" = "herdr" ]; then printf '%s' "${HERDR_PANE_ID:-}"; fi
+  case "$(current_backend)" in
+    herdr) printf '%s' "${HERDR_PANE_ID:-}" ;;
+    hc)    printf '%s' "${HC_TERMINAL_ID:-}" ;;
+  esac
 }
 
 C_OK=$'\033[32m'; C_WARN=$'\033[33m'; C_ERR=$'\033[31m'; C_DIM=$'\033[2m'; C_OFF=$'\033[0m'
@@ -42,6 +49,7 @@ usage() {
 hdship — agent-to-agent task handoff over herdr
 
   hdship send <target> (--task-file F | --task TEXT) [options]
+        --from NAME          who A is (default: this terminal, from HC_TERMINAL_ID / HERDR_PANE_ID)
         --title T            label for the request
         --deadline 30m       how long before status shows it as overdue (s/m/h/d)
         --no-prompt          create the request but do not prompt B (for testing)
@@ -163,6 +171,7 @@ cmd_send() {
       --task-file) task_file="${2:-}"; shift 2 ;;
       --task)      task_text="${2:-}"; shift 2 ;;
       --title)     title="${2:-}"; shift 2 ;;
+      --from)      SELF_ENV="${2:-}"; shift 2 ;;
       --deadline)  deadline="${2:-}"; shift 2 ;;
       --no-prompt) no_prompt=1; shift ;;
       --dry-run)   dry_run=1; shift ;;
@@ -185,6 +194,10 @@ cmd_send() {
   local self_p; self_p="$(self_pane)"
   if [ -n "$self_p" ] && [ "$target" = "$self_p" ] && [ "${FORCE_SELF:-0}" != "1" ]; then
     die "target is A's own pane ($self_p) — that is a self-wake loop. Set FORCE_SELF=1 to override."
+  fi
+  if [ -z "$self_p" ]; then
+    warn "A's address is unknown on this runtime — the peer will not be able to wake you,\n" \
+        "  and you will have to poll: hdship collect. Set HDSHIP_SELF=<name> or pass --from <name>."
   fi
 
   local req; req="$(new_req_id)"
@@ -241,7 +254,7 @@ EOF
   backend_ok || die "hdship-backend not found (set HDSHIP_BACKEND_BIN)"
   local tf; tf="$(mktemp)"; printf '%s' "$composed" >"$tf"
   local out
-  out="$(hb prompt "$target" --text-file "$tf" --timeout 1800000 2>&1)"; local rc=$?
+  out="$(hb prompt "$target" --text-file "$tf" --no-wait 2>&1)"; local rc=$?
   rm -f "$tf"
   if [ $rc -ne 0 ] || [ "$(printf '%s' "$out" | jfield ok)" != "true" ]; then
     jset "$dir/meta.json" "status=prompt_failed"
