@@ -2036,10 +2036,23 @@ async function boxClose(target) {
   }
   const db = openDb();
   const row = db.prepare("select * from conversations where label = ? or pane = ?").get(target, target);
+
+  // Not every target is a conversation: `box ensure <channel>` creates a
+  // channel-level one that no request points at, so there is no row for it.
   if (!row) {
+    const hit = (await boxTargets()).find((t) => t.id === target || t.name === target);
     db.close();
-    warn(`no conversation pane matches "${target}" (see: hdshipd box list)`);
-    process.exit(1);
+    if (!hit) {
+      warn(`no target matches "${target}" (see: hdshipd box list)`);
+      process.exit(1);
+    }
+    const r = await bk(["close", hit.id], { timeoutMs: 30000 }).catch(() => ({ ok: false }));
+    if (!r.ok) {
+      warn(`could not close ${hit.id}: ${r.error ?? "unknown"}`);
+      process.exit(1);
+    }
+    log(`closed ${hit.id} (${hit.name || hit.agent || "no name"})`);
+    return;
   }
   const panes = await boxTargets();
   const p = panes.find((x) => x.id === row.pane);

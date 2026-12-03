@@ -124,7 +124,9 @@ const hc = {
   name: "hc",
 
   async list() {
-    const r = await run(HC_BIN, ["ls", "--all", "--json"]);
+    // Live terminals only: `--all` also returns finished ones, which are not
+    // targets and only make listings noisy.
+    const r = await run(HC_BIN, ["ls", "--json"]);
     if (r.code !== 0) return { ok: false, error: r.stderr.trim() || "hc ls failed" };
     const j = jsonOf(r.stdout) ?? {};
     const targets = (j.terminals ?? []).map((t) => ({
