@@ -2029,9 +2029,14 @@ async function resolvePaneForDispatch(cfg, row, q) {
   return provision(String(row.source));
 }
 
-async function boxClose(target) {
+/** Does this target name look like one of ours (channel-<slug>-<hash>)? */
+function looksLikeOurName(name) {
+  return /^[a-z][a-z0-9_-]*-[0-9a-f]{4}$/.test(String(name ?? ""));
+}
+
+async function boxClose(target, { force = false } = {}) {
   if (!target) {
-    warn("usage: hdshipd box close <label-or-pane>");
+    warn("usage: hdshipd box close <label-or-pane> [--force]");
     process.exit(1);
   }
   const db = openDb();
@@ -2044,6 +2049,15 @@ async function boxClose(target) {
     db.close();
     if (!hit) {
       warn(`no target matches "${target}" (see: hdshipd box list)`);
+      process.exit(1);
+    }
+    // Closing something we did not create is not a decision this command gets
+    // to make on its own: in hc the same namespace holds the desktop app's own
+    // terminals, and "it looked like mine" is exactly how one got killed.
+    const ours = /^message-boxes \//.test(String(hit.where ?? "")) || looksLikeOurName(hit.name);
+    if (!ours && !force) {
+      warn(`${hit.id} (${hit.name || hit.agent || "no name"}, where=${JSON.stringify(hit.where ?? null)}) ` +
+        "was not created by hdship — refusing. Re-run with --force if you really mean it.");
       process.exit(1);
     }
     const r = await bk(["close", hit.id], { timeoutMs: 30000 }).catch(() => ({ ok: false }));
@@ -2329,7 +2343,7 @@ switch (cmd) {
       });
       break;
     }
-    if (sub === "close") { await boxClose(rest[0]); break; }
+    if (sub === "close") { await boxClose(rest[0], { force: rest.includes("--force") }); break; }
     if (sub === "gc") { await boxGc(); break; }
     warn(`unknown box subcommand: ${sub} (try: list | ensure <channel> | close <label> | gc)`);
     process.exit(1);

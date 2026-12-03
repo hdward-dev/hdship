@@ -328,3 +328,24 @@ $ HDSHIP_BACKEND=herdr hdship done REQ-…
 所以跨运行时接力是安全的：结果文件照常落地，唤醒 A 也不会走错地方。
 如果你在 herdr 的 pane 里发一条给 hc 的任务，A 不会被误记成 herdr 的 pane id ——
 `HERDR_PANE_ID` 只在后端是 `herdr` 时才会被当作 A 的地址。
+
+## 不要动不是自己建的目标
+
+`hc` 的 terminal 命名空间是**共用的** —— 桌面版自己开的终端、你手动起的、网关为会话建的，全在同一个
+`hc ls` 里。凭「看着像我的」去 `kill` 会误伤，这条规矩是拿一次真事故换来的：
+
+> 排查时看到一个陌生地址的 terminal，假定是自己刚才测试的残留，先 `kill` 了再去看它的
+> `where` —— 那是用户一分钟前在桌面版里新开的窗口。
+
+判断归属，**只看这两个字段，且在动手之前看**：
+
+```sh
+hc ls --json | node -e '...'   # 每条有 where 和 labels
+```
+
+- `where` 以 `message-boxes /` 开头 → 网关为会话建的，可以关（用 `hdshipd box close`）
+- `labels` 里有 `herdr.space` / `herdr.tab` → 桌面版的终端，**永远不要碰**
+- 都不是 → 不认识的东西，不要碰
+
+`hdshipd box close` 现在会自己拦：目标不是我们建的会直接拒绝（退出码 1），除非显式 `--force`。
+`hdshipd box gc` 只回收 `conversations` 表里记录的目标，不会碰其它。

@@ -139,6 +139,9 @@ const hc = {
       statusMsg: statusParts(t.status ?? t.state).msg,
       cwd: t.cwd ?? "",
       labels: t.labels ?? {},
+      // hc groups terminals by this label ("space / tab"); the daemon uses it to
+      // tell our own targets from the desktop app’s.
+      where: t.where ?? t.labels?.where ?? "",
       pid: t.foreground?.pid ?? t.pid ?? 0,
       turn: t.turn ?? 0,
     }));
