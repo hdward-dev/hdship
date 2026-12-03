@@ -406,8 +406,8 @@ cmd_status() {
   [ -d "$REQDIR" ] || { dim "no requests yet"; return 0; }
 
   local now; now=$(now_epoch)
-  printf '%-24s %-10s %-7s %-9s %-8s %s\n' "REQ" "TARGET" "WHERE" "STATE" "AGE" "DEADLINE"
-  local any=0
+  printf '%-24s %-10s %-7s %-11s %-8s %s\n' "REQ" "TARGET" "WHERE" "STATE" "AGE" "DEADLINE"
+  local any=0 unread=0 no_cb=0
   for d in "$REQDIR"/*/; do
     [ -d "$d" ] || continue
     local req meta target status created deadline_at
@@ -419,6 +419,16 @@ cmd_status() {
     [ -e "$d/DONE" ] && status="done"
     if [ "$show_all" != "1" ] && [ "$status" = "done" ] && [ -e "$d/COLLECTED" ]; then continue; fi
 
+    # A finished result nobody has read yet is the thing you actually care about:
+    # quiet when the callback could not reach A, invisible if status hid it.
+    local mark=""
+    if [ "$status" = "done" ] && [ ! -e "$d/COLLECTED" ]; then
+      mark="${C_WARN}*${C_OFF}"; unread=$((unread + 1))
+    fi
+    if [ "$status" = "done" ] && [ ! -e "$d/COLLECTED" ] && [ -z "$(jget "$meta" notified_at)" ]; then
+      no_cb=$((no_cb + 1))
+    fi
+
     local age=$(( now - ${created:-$now} ))
     local ddl="—"
     if [ -n "$deadline_at" ]; then
@@ -427,10 +437,16 @@ cmd_status() {
       else ddl="in $(human_age "$left")"; fi
     fi
     local where; where="$(jget "$meta" backend 2>/dev/null)"
-    printf '%-24s %-10s %-7s %-9s %-8s %s\n' "$req" "${target:--}" "${where:--}" "${status:--}" "$(human_age "$age")" "$ddl"
+    printf '%-24s %-10s %-7s %-11s %-8s %s\n' "$req" "${target:--}" "${where:--}" "${status:--}${mark}" "$(human_age "$age")" "$ddl"
     any=1
   done
   [ "$any" = "1" ] || dim "no active requests"
+
+  if [ "$unread" -gt 0 ]; then
+    say ""
+    say "${C_WARN}${unread} unread result(s)${C_OFF} — run: hdship collect"
+    [ "$no_cb" -gt 0 ] && dim "  ($no_cb of them never reached A: no callback was delivered — that is what collect is for)"
+  fi
 }
 
 # ---------- inspect ----------
