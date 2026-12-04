@@ -315,11 +315,19 @@ cmd_done() {
       if [ -n "$be" ] && [ "$be" != "$here" ]; then
         dim "  (A lives on '$be', this shell is on '$here' — notifying through '$be')"
       fi
-      local waited=0
-      while [ "$waited" -lt 600 ]; do
-        [ "$(hb_on "${be:-$here}" status "$a_pane" 2>/dev/null | jfield status)" = "idle" ] && break
+      # A has to be free for the message to land as a turn — but "free" is not
+      # the same as "idle": an agent that just finished its turn sits at `done`
+      # and never goes back to `idle` on its own. Waiting for `idle` burned the
+      # full timeout on every callback (11-minute-late notifications in the log).
+      # So wait only while it is actually working.
+      local waited=0 a_status
+      # 20s is enough patience for a busy peer; hc queues the message anyway.
+      while [ "$waited" -lt 20 ]; do
+        a_status="$(hb_on "${be:-$here}" status "$a_pane" 2>/dev/null | jfield status)"
+        [ "$a_status" != "working" ] && break
         sleep 2; waited=$((waited + 2))
       done
+      [ "$a_status" = "working" ] && warn "$a_pane is still working; delivering anyway"
       [ "$waited" -ge 600 ] && warn "waited for $a_pane to reach idle, continuing anyway"
 
       local msg="$req done — $dir/result.md"
